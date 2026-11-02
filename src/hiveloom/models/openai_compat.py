@@ -157,6 +157,17 @@ class OpenAICompatProvider(ModelProvider):
             if {"reasoning", "reasoning_effort"} & params.keys()
             else openai_compat_reasoning_fields(self._reasoning_style, config.reasoning)
         )
+        # The chat-template style says the same thing twice (`reasoning_effort`
+        # and `enable_thinking`); an explicit `enable_thinking` takes the toggle
+        # over, so the mapped effort must not go out beside it as a second,
+        # possibly opposite, switch.
+        explicit_kwargs = params.get("chat_template_kwargs")
+        if (
+            self._reasoning_style == "chat_template"
+            and isinstance(explicit_kwargs, dict)
+            and "enable_thinking" in explicit_kwargs
+        ):
+            reasoning_fields.pop("reasoning_effort", None)
         payload: dict[str, Any] = {
             # The reasoning mapping goes first, so an explicit `model.params`
             # key beats it, and the spec-declared fields beat both — the keys
@@ -353,6 +364,9 @@ def normalize_openai_response(
         message.get("reasoning"),
         message.get("reasoning_content"),
     )
+    # Salvaged reasoning keeps the turn in the transcript, but it is not an
+    # answer: a turn cut off mid-thought must still read as "no answer".
+    text_is_reasoning = bool(text) and not _first_nonblank(message.get("content"))
 
     tool_calls: list[ToolCall] = []
     content_blocks: list[dict[str, Any]] = []
@@ -503,6 +517,7 @@ def normalize_openai_response(
         billed_cost_usd=billed_cost_usd,
         reasoning=replay_fields or None,
         provider_metadata=provider_metadata,
+        text_is_reasoning=text_is_reasoning,
     )
 
 

@@ -926,8 +926,12 @@ class AgentLoop:
             "provider_request_id": response.provider_request_id or None,
             "stop_reason": response.stop_reason,
             # No text and no tool call: what a turn that spent its budget
-            # reasoning looks like from outside.
-            "output_empty": not response.text.strip() and not response.tool_calls,
+            # reasoning looks like from outside. Reasoning the provider salvaged
+            # into the text is still no answer.
+            "output_empty": (
+                not response.tool_calls
+                and (response.text_is_reasoning or not response.text.strip())
+            ),
             "reasoning_sent": response.reasoning_sent,
             "usage": response.usage.model_dump(),
             "cost_usd": cost,

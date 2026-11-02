@@ -152,6 +152,13 @@ class ModelResponse(BaseModel):
             "(keys and values; empty when none), after `model.params` overrides."
         ),
     )
+    text_is_reasoning: bool = Field(
+        default=False,
+        description=(
+            "True when `text` is reasoning salvaged from a reply whose answer "
+            "content was blank: the turn carries no final answer."
+        ),
+    )
 
     @field_validator("billed_cost", "billed_cost_usd")
     @classmethod

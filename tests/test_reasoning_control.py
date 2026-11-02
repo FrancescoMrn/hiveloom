@@ -132,6 +132,31 @@ def test_an_explicit_object_param_keeps_the_mapped_switch(monkeypatch):
         params={"chat_template_kwargs": {"enable_thinking": True}},
     )
     assert sent["chat_template_kwargs"] == {"enable_thinking": True}
+    # The explicit toggle took over: the mapped "off" must not ride along.
+    assert "reasoning_effort" not in sent
+
+
+def test_an_explicit_enable_thinking_drops_the_mapped_effort(monkeypatch):
+    sent, response = _complete(
+        monkeypatch,
+        style="chat_template",
+        reasoning="low",
+        params={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    assert "reasoning_effort" not in sent
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    # The record names what went out, not what was mapped.
+    assert response.reasoning_sent == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def test_an_explicit_enable_thinking_leaves_other_styles_alone(monkeypatch):
+    sent, _ = _complete(
+        monkeypatch,
+        style="openai",
+        reasoning="low",
+        params={"chat_template_kwargs": {"enable_thinking": True}},
+    )
+    assert sent["reasoning_effort"] == "low"
 
 
 def test_an_explicit_switch_under_another_name_replaces_the_mapping(monkeypatch):
@@ -200,6 +225,22 @@ def test_usage_without_details_has_no_reasoning_tokens():
         }
     )
     assert response.usage.reasoning_tokens == 0
+
+
+def test_salvaged_reasoning_is_flagged_as_no_answer():
+    response = normalize_openai_response(
+        {"choices": [{"finish_reason": "length", "message": {
+            "content": " ", "reasoning_content": "thinking..."}}]}
+    )
+    # Kept as text so the transcript carries it, but marked as not an answer.
+    assert response.text == "thinking..."
+    assert response.text_is_reasoning is True
+    response = normalize_openai_response(
+        {"choices": [{"finish_reason": "stop", "message": {
+            "content": "42", "reasoning_content": "thinking..."}}]}
+    )
+    assert response.text == "42"
+    assert response.text_is_reasoning is False
 
 
 def test_usage_addition_sums_reasoning_tokens():
@@ -454,6 +495,38 @@ def test_a_one_turn_run_that_reasoned_to_the_ceiling_says_so(harness_dir: Path):
     assert call["output_empty"] is True
     assert call["usage"]["reasoning_tokens"] == 1190
     assert call["reasoning_sent"] == {"reasoning_effort": "low"}
+
+
+def test_a_reasoning_only_cut_off_turn_from_an_openai_host_says_so(
+    monkeypatch, harness_dir: Path
+):
+    # The real normalizer salvages the reasoning into the text; the diagnosis
+    # must still see a turn with no answer.
+    construct.set_field(harness_dir, "loop.require_verification", "false")
+    construct.set_field(harness_dir, "loop.max_turns", "1")
+    construct.set_field(harness_dir, "model.max_tokens", "1200")
+    reply = {
+        "choices": [{"finish_reason": "length", "message": {
+            "content": "", "reasoning_content": "Let me think about this..."}}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 1200,
+            "completion_tokens_details": {"reasoning_tokens": 1190},
+        },
+    }
+    monkeypatch.setattr(
+        "hiveloom.models.openai_compat.urlrequest.urlopen",
+        lambda request, timeout=0: _Response(reply),
+    )
+    result = runner.run_harness(
+        harness_dir, "go", provider=OpenAICompatProvider("http://localhost:9")
+    )
+    assert result.status == "truncated"
+    assert "hit model.max_tokens (1200) with no answer" in result.reason
+    assert "1190 reasoning tokens" in result.reason
+    call = result.provider_calls[0]
+    assert call["stop_reason"] == "max_tokens"
+    assert call["output_empty"] is True
 
 
 def test_the_diagnosis_survives_a_validator_that_cannot_pass_on_nothing(harness_dir: Path):
