@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Evolution can now rewrite Markdown files already declared as playbook
+  prompts through a separate `prose_changes` channel with its own approval:
+  `proposals apply --approve-prose` (and `approve_prose` over HTTP and in the
+  Workbench), distinct from `--approve-code` for validator/hook source.
+  Undeclared files are rejected by the gate, and queued prompt edits stored in
+  `code_changes` are reclassified there, so a prose approver can never apply
+  executable code (and a code approver never applies prose).
 - The `run` and HTTP `/run` result payloads now carry a top-level `cost_source`
   (`billed` / `estimated` / `mixed` / `none`), so a user can tell at a glance
   whether a run's `cost_usd` was charged by a real provider or only estimated

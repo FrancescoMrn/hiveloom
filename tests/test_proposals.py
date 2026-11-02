@@ -686,6 +686,143 @@ def test_cli_proposals_reject(tmp_path: Path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# prose_changes: declared playbook prompts, approved separately from code
+# --------------------------------------------------------------------------- #
+def _queue_prose_proposal(harness: Path, payload: dict) -> str:
+    spec = load_spec(harness)
+    with Hive() as hive:
+        record = create_proposal(
+            hive,
+            spec,
+            harness,
+            _report(),
+            FakeStrongModel([json.dumps(payload)]),
+            trigger="manual",
+        )
+    return record.id
+
+
+def test_cli_applies_declared_prompt_with_approve_prose(tmp_path: Path):
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    construct.add_validator(harness, code="validators/check.py:validate")
+    check_before = (harness / "validators" / "check.py").read_text()
+    proposal_id = _queue_prose_proposal(
+        harness,
+        {
+            "rationale": "tighten targeting",
+            "code_changes": [
+                {"file": "validators/check.py", "source": "# replaced\n", "rationale": "r"}
+            ],
+            "prose_changes": [
+                {
+                    "file": "playbooks/targeting.md",
+                    "source": "# Targeting\n\nUse only verified candidates.\n",
+                    "rationale": "exclude unseen ids",
+                }
+            ],
+        },
+    )
+
+    result = cli_runner.invoke(
+        cli.app,
+        [
+            "proposals",
+            "apply",
+            str(harness),
+            proposal_id,
+            "--approve-prose",
+            "playbooks/targeting.md",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == ExitCode.OK, result.stdout
+    body = json.loads(result.stdout)
+    assert body["applied_prose"] == ["playbooks/targeting.md"]
+    assert body["applied_code"] == []
+    assert body["pending_code"] == ["validators/check.py"]
+    assert "verified candidates" in (harness / "playbooks" / "targeting.md").read_text()
+    assert (harness / "validators" / "check.py").read_text() == check_before
+
+
+def test_prose_only_proposal_is_queueable(tmp_path: Path):
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    proposal_id = _queue_prose_proposal(
+        harness,
+        {
+            "rationale": "tighten targeting",
+            "prose_changes": [{"file": "playbooks/targeting.md", "source": "# new\n"}],
+        },
+    )
+
+    with Hive() as hive:
+        record = get_proposal(hive, proposal_id)
+    assert record is not None
+    assert [change.file for change in record.gate.prose_changes] == [
+        "playbooks/targeting.md"
+    ]
+
+
+def test_legacy_prompt_code_change_needs_prose_approval_by_id(tmp_path: Path):
+    """A queued proposal that carried prompt Markdown under ``code_changes``
+    is reclassified at apply time: a code approver cannot apply it, a prose
+    approver can, and a refused call leaves the row pending."""
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    prompt = harness / "playbooks" / "targeting.md"
+    before = prompt.read_text()
+    proposal_id = _queue_prose_proposal(
+        harness,
+        {
+            "rationale": "tighten targeting",
+            "code_changes": [{"file": "playbooks/targeting.md", "source": "# legacy\n"}],
+        },
+    )
+
+    with Hive() as hive:
+        refused = apply_proposal_by_id(
+            hive, harness, proposal_id, approve_code=lambda _change: True
+        )
+        assert refused.changed is False
+        assert refused.applied_code == []
+        assert refused.pending_prose == ["playbooks/targeting.md"]
+        assert prompt.read_text() == before
+        assert get_proposal(hive, proposal_id).status == "pending"
+
+        applied = apply_proposal_by_id(
+            hive, harness, proposal_id, approve_prose=lambda _change: True
+        )
+        assert applied.changed is True
+        assert applied.applied_prose == ["playbooks/targeting.md"]
+        assert get_proposal(hive, proposal_id).status == "applied"
+    assert prompt.read_text() == "# legacy\n"
+
+
+def test_make_approve_prose_allowlist_json_and_interactive_modes(
+    tmp_path: Path, monkeypatch
+):
+    from hiveloom.cli import _make_approve_prose
+    from hiveloom.evolve.evolver import ProseChange
+
+    harness = _harness(tmp_path)
+    change = ProseChange(file="playbooks/targeting.md", source="x", rationale="r")
+
+    approve = _make_approve_prose(
+        harness, json_output=False, allowlist={"playbooks/targeting.md"}
+    )
+    assert approve(change) is True
+
+    approve = _make_approve_prose(harness, json_output=True)
+    assert approve(change) is False
+
+    monkeypatch.setattr("typer.confirm", lambda *a, **k: True)
+    approve = _make_approve_prose(harness, json_output=False)
+    assert approve(change) is True
+
+
+# --------------------------------------------------------------------------- #
 # cli._make_approve_code (shared by `evolve` and `proposals apply`)
 # --------------------------------------------------------------------------- #
 def test_make_approve_code_allowlist_json_and_interactive_modes(tmp_path: Path, monkeypatch):

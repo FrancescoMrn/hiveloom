@@ -13,6 +13,9 @@ signatures plus recent failed runs with their verifier feedback).
   the harness lists as frozen. Proposals touching them are rejected outright.
 - Regenerating a code hook's source is allowed but always requires explicit
   human approval before it is applied.
+- A playbook prompt file listed in the current spec may be rewritten under
+  `prose_changes`. Prose has its own approval gate. It cannot target hooks,
+  extensions, validators, or an undeclared file.
 - Metric objectives are evaluator-owned and frozen. Never propose changing the
   objectives. Treat each unit/source/scope and execution cohort separately.
 - A hard metric floor or ceiling cannot be traded for improvement in another
@@ -149,6 +152,9 @@ every model call of every run.
 - If the failures are verifier feedback showing the *logic* is wrong (not the
   prompt), propose a regenerated code hook under `code_changes` with corrected
   source and a rationale.
+- If one playbook's guidance caused the failure, put the full replacement for
+  its declared prompt Markdown file under `prose_changes`. Do not change the
+  prompt path in YAML.
 - Every change carries a short `rationale` tied to the located signal it
   targets, citing its counts.
 - When metric objectives are configured, add `objective_expectations` naming at
@@ -177,6 +183,9 @@ Return **only** a JSON object (no prose, no fences):
   "code_changes": [
     {"file": "validators/check.py", "source": "def validate(...):\n    ...\n", "rationale": "..."}
   ],
+  "prose_changes": [
+    {"file": "playbooks/targeting.md", "source": "# Targeting\n...\n", "rationale": "..."}
+  ],
   "objective_expectations": [
     {"metric": "quality", "expected_change": "increase", "rationale": "n=20, baseline mean 0.61, runs run_a...run_t"}
   ]
@@ -186,5 +195,5 @@ Return **only** a JSON object (no prose, no fences):
 `target` is required. `signal` is copied exactly from the signal map's
 `targets` (or is `metric:<objective>`); `expect` is `increase` or `decrease`;
 `by` is optional.
-Omit `code_changes` (or use `[]`) when a YAML-only change suffices.
+Omit `code_changes` or `prose_changes` (or use `[]`) when they are unnecessary.
 Omit `objective_expectations` only when the harness declares no objectives.

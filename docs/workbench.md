@@ -220,8 +220,10 @@ cost and run id — or, when nothing was handed over, the reason.
 ## Improvement stays gated
 
 The copilot may draft an improvement; **applying it is a distinct user action**.
-The UI applies accepted YAML changes explicitly and leaves code changes
-unapproved unless you select them — silence is a refusal, not consent. Frozen
+The UI applies accepted YAML changes explicitly and leaves code changes and
+playbook prompt (prose) changes unapproved unless you select them — they are
+sent as separate `approve_code` and `approve_prose` lists, and silence is a
+refusal, not consent. Frozen
 safety fields remain protected by hiveloom's evolution gate, which the UI cannot
 bypass because it goes through the same `construct` API everything else does.
 
