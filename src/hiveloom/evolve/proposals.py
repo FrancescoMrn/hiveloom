@@ -34,6 +34,7 @@ from hiveloom.evolve.evolver import (
     CodeChange,
     GateResult,
     MutationProposal,
+    ProseChange,
     YamlChange,
 )
 from hiveloom.generate.llm import StrongModel
@@ -142,7 +143,9 @@ def create_proposal(
 
     proposal = evolver.propose(spec, report, model)
     gate_result = evolver.gate(spec, proposal)
-    queueable = bool(gate_result.accepted or gate_result.code_changes)
+    queueable = bool(
+        gate_result.accepted or gate_result.code_changes or gate_result.prose_changes
+    )
     if not queueable and not record_empty_as_rejected:
         raise ProposalQueueError("proposal has no applicable changes after gating")
 
@@ -321,14 +324,15 @@ def _appends_memory_only(proposal: MutationProposal) -> bool:
     the first applied memory proposal moved the spec version hash and left every
     other queued one permanently unappliable.
 
-    Code changes are excluded deliberately: regenerated source is written
-    against a spec the harness may no longer have. The gate, full re-validation,
-    and rollback still run at apply, so an append that would break a budget is
-    refused there like any other.
+    Code and prose changes are excluded deliberately: regenerated source or
+    prompt text is written against a spec the harness may no longer have. The
+    gate, full re-validation, and rollback still run at apply, so an append
+    that would break a budget is refused there like any other.
     """
     return (
         bool(proposal.yaml_changes)
         and not proposal.code_changes
+        and not proposal.prose_changes
         and all(change.path == MEMORY_APPEND_PATH for change in proposal.yaml_changes)
     )
 
@@ -339,6 +343,7 @@ def apply_proposal_by_id(
     proposal_id: str,
     *,
     approve_code: Callable[[CodeChange], bool] | None = None,
+    approve_prose: Callable[[ProseChange], bool] | None = None,
     apply_yaml: bool = True,
     confirm_apply_yaml: Callable[[], bool] | None = None,
 ) -> ApplyResult:
@@ -355,11 +360,11 @@ def apply_proposal_by_id(
     ``confirm_apply_yaml``, when given, is called *after* the trust/existence/
     staleness checks above pass — and overrides ``apply_yaml`` with its
     result — so an interactive caller's confirmation prompt (like
-    ``approve_code``'s, per code change) never fires for a proposal that was
+    ``approve_code``'s and ``approve_prose``'s, per file) never fires for a proposal that was
     going to be rejected anyway.
 
-    A call that applies *nothing* — the YAML was declined and no code change
-    approved — leaves the row ``pending`` and releases the claim, so the
+    A call that applies *nothing* — the YAML was declined and no code or prose
+    change approved — leaves the row ``pending`` and releases the claim, so the
     proposal is still there to apply, not silently resolved as though the
     lesson had landed.
     """
@@ -399,6 +404,7 @@ def apply_proposal_by_id(
             proposal,
             hive=hive,
             approve_code=approve_code,
+            approve_prose=approve_prose,
             apply_yaml=apply_yaml,
             proposal_id=proposal_id,
         )

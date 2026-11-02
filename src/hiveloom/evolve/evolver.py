@@ -70,6 +70,14 @@ class CodeChange(BaseModel):
     rationale: str = ""
 
 
+class ProseChange(BaseModel):
+    """A rewrite of a prompt file already declared by the harness."""
+
+    file: str
+    source: str
+    rationale: str = ""
+
+
 class ObjectiveExpectation(BaseModel):
     """The configured metric this proposal expects to improve."""
 
@@ -104,6 +112,7 @@ class MutationProposal(BaseModel):
     target: SignalTarget | None = None
     yaml_changes: list[YamlChange] = Field(default_factory=list)
     code_changes: list[CodeChange] = Field(default_factory=list)
+    prose_changes: list[ProseChange] = Field(default_factory=list)
     objective_expectations: list[ObjectiveExpectation] = Field(default_factory=list)
 
     def prediction(self) -> dict[str, Any] | None:
@@ -122,6 +131,7 @@ class GateResult(BaseModel):
     accepted: list[YamlChange] = Field(default_factory=list)
     rejected: list[dict[str, str]] = Field(default_factory=list)  # {path, reason}
     code_changes: list[CodeChange] = Field(default_factory=list)
+    prose_changes: list[ProseChange] = Field(default_factory=list)
 
 
 class ApplyResult(BaseModel):
@@ -134,6 +144,8 @@ class ApplyResult(BaseModel):
     rejected: list[dict[str, str]] = Field(default_factory=list)
     applied_code: list[str] = Field(default_factory=list)
     pending_code: list[str] = Field(default_factory=list)
+    applied_prose: list[str] = Field(default_factory=list)
+    pending_prose: list[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -487,7 +499,9 @@ def _target_problem(
     feedback inside the repair loop like malformed JSON.
     """
     signal_map = report.signal_map
-    if signal_map is None or not (proposal.yaml_changes or proposal.code_changes):
+    if signal_map is None or not (
+        proposal.yaml_changes or proposal.code_changes or proposal.prose_changes
+    ):
         return None
     shown = ", ".join(signal_map.targets[:20]) or "success_rate"
     if proposal.target is None and proposal.objective_expectations:
@@ -557,10 +571,11 @@ def touches_frozen(path: str, patterns: set[str]) -> bool:
 def gate(spec: HarnessSpec, proposal: MutationProposal) -> GateResult:
     """Split proposed YAML changes into accepted and rejected.
 
-    Code changes pass through unchanged — they are gated separately by human
-    approval at apply time. The accepted YAML batch must also produce a
-    schema-valid spec; otherwise every provisionally accepted change is
-    rejected as part of that invalid batch.
+    Code and prose changes are gated separately by human approval at apply
+    time. Prose is limited to prompt files already declared by a playbook.
+    The accepted YAML batch must also produce a schema-valid spec; otherwise
+    every provisionally accepted change is rejected as part of that invalid
+    batch.
     """
     objective_problem = _objective_expectation_problem(spec, proposal, lessons_exempt=True)
     if objective_problem is not None:
@@ -623,7 +638,41 @@ def gate(spec: HarnessSpec, proposal: MutationProposal) -> GateResult:
             rejected.extend({"path": change.path, "reason": reason} for change in accepted)
             accepted = []
 
-    return GateResult(accepted=accepted, rejected=rejected, code_changes=proposal.code_changes)
+    prompt_files = {
+        Path(playbook.prompt).as_posix()
+        for playbook in spec.playbooks
+        if playbook.prompt
+    }
+    prose_changes = list(proposal.prose_changes)
+    code_changes: list[CodeChange] = []
+    # Proposal artifacts created before prose_changes existed used
+    # code_changes for prompt Markdown. Reclassify those at the gate so queued
+    # proposals keep the narrower approval path after an upgrade.
+    for change in proposal.code_changes:
+        if Path(change.file).as_posix() in prompt_files:
+            prose_changes.append(ProseChange.model_validate(change.model_dump()))
+        else:
+            code_changes.append(change)
+
+    accepted_prose: list[ProseChange] = []
+    for change in prose_changes:
+        normalized = Path(change.file).as_posix()
+        if normalized not in prompt_files:
+            rejected.append(
+                {
+                    "path": change.file,
+                    "reason": "prose changes may only target declared playbook prompt files",
+                }
+            )
+        else:
+            accepted_prose.append(change)
+
+    return GateResult(
+        accepted=accepted,
+        rejected=rejected,
+        code_changes=code_changes,
+        prose_changes=accepted_prose,
+    )
 
 
 def _objective_expectation_problem(
@@ -669,6 +718,7 @@ def _is_lesson_only(proposal: MutationProposal) -> bool:
     return (
         bool(proposal.yaml_changes)
         and not proposal.code_changes
+        and not proposal.prose_changes
         and all(change.path == MEMORY_APPEND_PATH for change in proposal.yaml_changes)
     )
 
@@ -936,13 +986,15 @@ def apply_proposal(
     *,
     hive: Hive | None = None,
     approve_code: Callable[[CodeChange], bool] | None = None,
+    approve_prose: Callable[[ProseChange], bool] | None = None,
     apply_yaml: bool = True,
     proposal_id: str | None = None,
 ) -> ApplyResult:
     """Gate and apply a proposal, versioning the spec and recording in the Hive.
 
-    ``approve_code`` is asked for each code change (defaults to reject). YAML
-    changes apply when ``apply_yaml`` is true and they pass the gate. The Hive
+    ``approve_code`` and ``approve_prose`` are asked for each corresponding
+    file change and default to reject. YAML changes apply when ``apply_yaml``
+    is true and they pass the gate. The Hive
     record keeps the proposal's prediction and what it changed, linked to
     ``proposal_id`` when it came from the queue, so the next version's runs can
     be assessed against the claim (see :mod:`hiveloom.evolve.assess`).
@@ -973,8 +1025,14 @@ def apply_proposal(
         (change, resolve_code_change_path(base, change.file, trace_dir=trace_dir))
         for change in result.code_changes
     ]
+    prose_targets = [
+        (change, resolve_code_change_path(base, change.file, trace_dir=trace_dir))
+        for change in result.prose_changes
+    ]
     applied_code: list[str] = []
     pending_code: list[str] = []
+    applied_prose: list[str] = []
+    pending_prose: list[str] = []
     # Full re-validation needs the code changes already on disk, because it
     # imports the hooks — so writing has to precede validating, and a failure
     # there would leave the harness mutated and invalid. Snapshot everything
@@ -991,7 +1049,17 @@ def apply_proposal(
             else:
                 pending_code.append(change.file)
 
-        changed = bool(applied_yaml or applied_code)
+        for change, target in prose_targets:
+            approved = approve_prose(change) if approve_prose is not None else False
+            if approved:
+                snapshot.take(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(change.source, encoding="utf-8")
+                applied_prose.append(change.file)
+            else:
+                pending_prose.append(change.file)
+
+        changed = bool(applied_yaml or applied_code or applied_prose)
         counter = read_counter(yaml_path)
         new_hash = old_hash
         if changed:
@@ -1020,6 +1088,7 @@ def apply_proposal(
                     changes={
                         "paths": [change.path for change in applied_yaml],
                         "code": applied_code,
+                        "prose": applied_prose,
                         "yaml_diff": diff[:_MAX_HISTORY_DIFF_CHARS],
                     },
                 )
@@ -1037,4 +1106,6 @@ def apply_proposal(
         rejected=result.rejected,
         applied_code=applied_code,
         pending_code=pending_code,
+        applied_prose=applied_prose,
+        pending_prose=pending_prose,
     )
