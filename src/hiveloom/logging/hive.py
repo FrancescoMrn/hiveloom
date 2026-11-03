@@ -1049,6 +1049,26 @@ class Hive:
                     component=str(payload.get("requested_model") or "model_router"),
                     summary=str(payload.get("error") or "model swap failed"),
                 )
+            elif etype == "playbook_switch" and not payload.get("ok"):
+                add(
+                    event,
+                    "playbook_gate_refusal",
+                    component=str(payload.get("to") or "(unknown)"),
+                    summary=str(
+                        payload.get("refused_reason")
+                        or payload.get("reason")
+                        or "a playbook switch was refused by its gate"
+                    ),
+                )
+            elif etype == "playbook_switch_failed":
+                add(
+                    event,
+                    "playbook_gate_refusal",
+                    component="no_playbooks",
+                    summary=str(
+                        payload.get("refused_reason") or "the harness declares no playbooks"
+                    ),
+                )
 
             previous_type = etype
 

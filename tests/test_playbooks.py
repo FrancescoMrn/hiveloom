@@ -450,8 +450,14 @@ def test_refused_switches_are_counted(tmp_path: Path):
     with Hive(hive_path) as hive:
         key = load_spec(directory / "harness.yaml").identity
         stats = {row["playbook"]: row for row in hive.playbook_stats(key)}
+        friction = hive.list_friction(key, category="playbook_gate_refusal")
     assert stats["gated"]["refusals"] == 1
     assert stats["gated"]["runs"] == 0
+    # The refusal is also friction, so a friction-trigger gate can see it; the
+    # run still succeeded, so it is recorded as recovered.
+    [refusal] = friction
+    assert refusal["component"] == "gated"
+    assert refusal["recovered"] is True
 
 
 # --------------------------------------------------------------------------- #

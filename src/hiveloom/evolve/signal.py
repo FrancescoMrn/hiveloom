@@ -62,6 +62,7 @@ _FRICTION_LEVERS: dict[str, tuple[str, ...]] = {
     "user_steer": ("system_prompt", "memory.entries"),
     "guardrail_block": ("system_prompt",),
     "provider_error": ("model",),
+    "playbook_gate_refusal": ("playbooks", "system_prompt"),
 }
 _STATUS_LEVERS: dict[str, tuple[str, ...]] = {
     "max_turns": ("loop.max_turns", "loop.policy", "system_prompt"),
