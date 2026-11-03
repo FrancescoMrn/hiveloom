@@ -365,6 +365,42 @@ def test_auto_propose_friction_trigger_drafts_on_a_successful_run(tmp_path: Path
     assert len(model.prompts) == 1
 
 
+_BLOCKING_ENTER = '''
+def on_enter(event):
+    return {"block": True, "reason": "data is stale, refresh first"}
+'''
+
+
+def test_auto_propose_friction_trigger_drafts_on_a_playbook_gate_refusal(tmp_path: Path):
+    harness = _friction_harness(tmp_path, category="playbook_gate_refusal")
+    (harness / "hooks").mkdir(exist_ok=True)
+    (harness / "hooks" / "enter.py").write_text(_BLOCKING_ENTER)
+    construct.add_playbook(harness, name="start", description="S", entry=True)
+    construct.add_playbook(
+        harness, name="gated", description="G", on_enter="hooks/enter.py:on_enter"
+    )
+    model = FakeStrongModel([_AUTO_PROPOSAL_PAYLOAD])
+    provider = FakeModelProvider(
+        [
+            tool_response("switch_playbook", {"name": "gated"}, call_id="c1"),
+            text_response("done"),
+        ]
+    )
+
+    result = runner.run_harness(harness, "go", provider=provider, strong_model=model)
+
+    assert result.status == "success"  # the refusal is non-fatal
+    identity = load_spec(harness).identity
+    with Hive() as hive:
+        [refusal] = hive.list_friction(identity, category="playbook_gate_refusal")
+        proposals = hive.list_proposals(harness_name=identity)
+    assert (refusal["component"], refusal["recovered"]) == ("gated", True)
+    assert len(proposals) == 1
+    assert proposals[0]["status"] == "pending"
+    assert proposals[0]["trigger"] == "auto"
+    assert len(model.prompts) == 1
+
+
 def test_auto_propose_friction_trigger_shares_the_failure_cooldown(tmp_path: Path):
     harness = _friction_harness(tmp_path)  # any category
     payload_two = json.dumps(
