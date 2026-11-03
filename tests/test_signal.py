@@ -302,9 +302,11 @@ def _refusal_population(tmp_path: Path, *, failing: int = 4, passing: int = 2) -
 
 
 def test_playbook_gate_refusal_maps_to_a_real_lever(tmp_path):
-    """A friction category is only useful if it names a lever: deleting the
-    ``playbook_gate_refusal`` entry from ``_FRICTION_LEVERS`` would leave this
-    mechanism with no lever and ``addressable == False``, so these lock it in."""
+    """A friction category is only useful if it names a playbook lever: deleting
+    the ``playbook_gate_refusal`` entry from ``_FRICTION_LEVERS`` drops
+    ``playbooks`` from this mechanism's lever list (a generic ``system_prompt``
+    fallback remains addressable), so the ``>= {playbooks}`` assertion -- not
+    addressability -- is what catches the regression."""
     from hiveloom.evolve.signal import _levers_for
 
     assert set(_levers_for("friction:playbook_gate_refusal")) >= {"playbooks"}
