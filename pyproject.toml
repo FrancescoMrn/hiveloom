@@ -51,6 +51,12 @@ Issues = "https://github.com/FrancescoMrn/hiveloom/issues"
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
 
+# PEP 735 dependency group so bare `uv sync`/`uv run` (no `--extra dev`) puts
+# the developer tooling on the PATH the quality-bar commands spawn from.
+# Additive to the `dev` extra.
+[dependency-groups]
+dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
+
 [project.scripts]
 hiveloom = "hiveloom.cli:app"
 
