@@ -261,11 +261,24 @@ def test_concurrency_limit_and_manifest_order_are_deterministic(tmp_path: Path):
     active = 0
     maximum_active = 0
 
+    # A constrained single-core runner can serialize the two 20 ms cells before
+    # they overlap, so pin the first pair of executions onto a barrier. This
+    # makes the max-concurrency assertion deterministic while preserving intent:
+    # the pool still runs at most `concurrency` cells at a time.
+    pair_lock = threading.Lock()
+    entered = 0
+    pair = threading.Barrier(2)
+
     def execute(**kwargs):
-        nonlocal active, maximum_active
+        nonlocal active, maximum_active, entered
+        with pair_lock:
+            this = entered
+            entered += 1
         with state_lock:
             active += 1
             maximum_active = max(maximum_active, active)
+        if this < 2:
+            pair.wait()
         time.sleep(0.02)
         try:
             return _completed_result(**kwargs)
