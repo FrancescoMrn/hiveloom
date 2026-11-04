@@ -195,9 +195,7 @@ def test_a_host_with_no_control_fails_the_call_before_sending(monkeypatch):
 
 
 def test_the_params_escape_hatch_still_works_on_a_host_with_no_control(monkeypatch):
-    sent, response = _complete(
-        monkeypatch, style="none", params={"thinking": {"type": "disabled"}}
-    )
+    sent, response = _complete(monkeypatch, style="none", params={"thinking": {"type": "disabled"}})
     assert sent["thinking"] == {"type": "disabled"}
     assert response.reasoning_sent == {}
 
@@ -229,15 +227,27 @@ def test_usage_without_details_has_no_reasoning_tokens():
 
 def test_salvaged_reasoning_is_flagged_as_no_answer():
     response = normalize_openai_response(
-        {"choices": [{"finish_reason": "length", "message": {
-            "content": " ", "reasoning_content": "thinking..."}}]}
+        {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"content": " ", "reasoning_content": "thinking..."},
+                }
+            ]
+        }
     )
     # Kept as text so the transcript carries it, but marked as not an answer.
     assert response.text == "thinking..."
     assert response.text_is_reasoning is True
     response = normalize_openai_response(
-        {"choices": [{"finish_reason": "stop", "message": {
-            "content": "42", "reasoning_content": "thinking..."}}]}
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": "42", "reasoning_content": "thinking..."},
+                }
+            ]
+        }
     )
     assert response.text == "42"
     assert response.text_is_reasoning is False
@@ -266,15 +276,11 @@ def test_claude_effort_levels_use_adaptive_thinking_and_effort(model_id):
 
 
 def test_claude_none_turns_thinking_off_where_the_model_allows_it():
-    assert claude_reasoning_fields("claude-opus-4-8", "none") == {
-        "thinking": {"type": "disabled"}
-    }
+    assert claude_reasoning_fields("claude-opus-4-8", "none") == {"thinking": {"type": "disabled"}}
     assert claude_reasoning_fields("claude-sonnet-5-5", "none") == {
         "thinking": {"type": "between_tools"}
     }
-    assert claude_reasoning_fields("claude-haiku-4-5", "none") == {
-        "thinking": {"type": "disabled"}
-    }
+    assert claude_reasoning_fields("claude-haiku-4-5", "none") == {"thinking": {"type": "disabled"}}
 
 
 @pytest.mark.parametrize("model_id", ["claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1"])
@@ -482,9 +488,7 @@ def test_a_one_turn_run_that_reasoned_to_the_ceiling_says_so(harness_dir: Path):
     construct.set_field(harness_dir, "loop.require_verification", "false")
     construct.set_field(harness_dir, "loop.max_turns", "1")
     construct.set_field(harness_dir, "model.max_tokens", "1200")
-    result = runner.run_harness(
-        harness_dir, "go", provider=FakeModelProvider([_truncated_empty()])
-    )
+    result = runner.run_harness(harness_dir, "go", provider=FakeModelProvider([_truncated_empty()]))
     # The existing machine-readable status carries it; no parallel field.
     assert result.status == "truncated"
     assert "hit model.max_tokens (1200) with no answer" in result.reason
@@ -497,17 +501,19 @@ def test_a_one_turn_run_that_reasoned_to_the_ceiling_says_so(harness_dir: Path):
     assert call["reasoning_sent"] == {"reasoning_effort": "low"}
 
 
-def test_a_reasoning_only_cut_off_turn_from_an_openai_host_says_so(
-    monkeypatch, harness_dir: Path
-):
+def test_a_reasoning_only_cut_off_turn_from_an_openai_host_says_so(monkeypatch, harness_dir: Path):
     # The real normalizer salvages the reasoning into the text; the diagnosis
     # must still see a turn with no answer.
     construct.set_field(harness_dir, "loop.require_verification", "false")
     construct.set_field(harness_dir, "loop.max_turns", "1")
     construct.set_field(harness_dir, "model.max_tokens", "1200")
     reply = {
-        "choices": [{"finish_reason": "length", "message": {
-            "content": "", "reasoning_content": "Let me think about this..."}}],
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {"content": "", "reasoning_content": "Let me think about this..."},
+            }
+        ],
         "usage": {
             "prompt_tokens": 10,
             "completion_tokens": 1200,
@@ -533,9 +539,7 @@ def test_the_diagnosis_survives_a_validator_that_cannot_pass_on_nothing(harness_
     construct.set_field(harness_dir, "loop.max_turns", "1")
     construct.set_field(harness_dir, "model.max_tokens", "1200")
     construct.add_validator(harness_dir, builtin="regex_match", pattern="42")
-    result = runner.run_harness(
-        harness_dir, "go", provider=FakeModelProvider([_truncated_empty()])
-    )
+    result = runner.run_harness(harness_dir, "go", provider=FakeModelProvider([_truncated_empty()]))
     assert result.status == "truncated"
     assert "no answer" in result.reason
     assert result.verdicts and not result.verdicts[0].passed
