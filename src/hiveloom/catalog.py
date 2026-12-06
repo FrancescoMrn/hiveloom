@@ -80,6 +80,41 @@ BUILTIN_TOOLS: dict[str, CatalogEntry] = _entries(
         tags=["write", "file"],
     ),
     CatalogEntry(
+        name="list_dir",
+        description=(
+            "List a directory inside the harness working directory, read-only: "
+            "entries sorted, directories marked with a trailing slash, nested "
+            "levels with `depth` (at most 4), at most 500 entries. Runtime-private "
+            "paths (.hiveloom, traces, .env files) and dependency or build trees "
+            "(.git, node_modules, .venv, __pycache__, dist, build, target, caches) "
+            "never appear."
+        ),
+        tags=["read", "file"],
+    ),
+    CatalogEntry(
+        name="glob",
+        description=(
+            "Find files inside the harness working directory by a wildcard "
+            "pattern matched segment by segment against each file's path relative "
+            "to `path`: `**` spans directories, `*` and `?` stay within one, so "
+            "`**/*.py` finds every Python file below `path` and `*.py` only those "
+            "directly in it. Read-only, at most 500 results, with the same private "
+            "and dependency trees skipped as list_dir."
+        ),
+        tags=["read", "file"],
+    ),
+    CatalogEntry(
+        name="grep",
+        description=(
+            "Search text files inside the harness working directory for a regular "
+            "expression, read-only: one `path:line: text` per match, lines clipped "
+            "to 300 characters, at most `max_matches` (default 100, cap 500), files "
+            "over 1 MiB and binary files skipped, with the same private and "
+            "dependency trees skipped as list_dir."
+        ),
+        tags=["read", "file"],
+    ),
+    CatalogEntry(
         name="load_skill",
         description=(
             "Read one of the harness's declared skills in full. Progressive "
@@ -443,6 +478,16 @@ CATALOGS: dict[str, dict[str, CatalogEntry]] = {
 EXTRA_ARGS_SAFE_BINARIES: frozenset[str] = frozenset(
     {"diff", "echo", "grep", "head", "ls", "printf", "pwd", "sort", "tail", "uniq", "wc"}
 )
+#: Interpreters the shell tool refuses whatever the rule says (they would run
+#: arbitrary code), and find's action flags it refuses in any argument. Shared
+#: with the runtime for the same reason as the set above: a rule the tool would
+#: never run must not pass ``hiveloom validate`` and reach the model's tool
+#: description.
+BLOCKED_SHELL_BINARIES: frozenset[str] = frozenset(
+    {"bash", "dash", "env", "fish", "lua", "node", "perl", "php", "python", "python3",
+     "ruby", "sh", "zsh"}
+)
+BLOCKED_SHELL_ARGUMENTS: frozenset[str] = frozenset({"-exec", "-execdir", "-delete"})
 
 
 def parse_shell_rule(rule: Any) -> tuple[list[str], bool]:
@@ -471,6 +516,16 @@ def parse_shell_rule(rule: Any) -> tuple[list[str], bool]:
             f"shell rule for '{argv[0]}' cannot allow arbitrary extra arguments "
             f"(allow_extra_args is limited to: {safe}); declare the exact argv instead"
         )
+    if argv[0] in BLOCKED_SHELL_BINARIES:
+        raise ValueError(
+            f"shell rule for '{argv[0]}' names an interpreter the shell tool never runs; "
+            "allowlist the program it would start instead"
+        )
+    for arg in argv[1:]:
+        if arg in BLOCKED_SHELL_ARGUMENTS:
+            raise ValueError(
+                f"shell rule for '{argv[0]}' includes '{arg}', which the shell tool never accepts"
+            )
     return argv, allow_extra
 
 

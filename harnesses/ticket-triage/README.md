@@ -37,11 +37,11 @@ Live: needs `ANTHROPIC_API_KEY` in `.env` (or any provider via
 `--provider/--model`); a run costs under a cent.
 
 ```bash
-hiveloom mcp list-tools --dir .   # discovery only: 3 tools, no model call
+hiveloom mcp list-tools --dir . --json # discovery only: 3 tools, no model call
 hiveloom run . --input-text "Triage all currently open tickets." --dry-run --json
 cp .env.example .env              # add ANTHROPIC_API_KEY
 hiveloom run . --input-text "Triage all currently open tickets." --json
-hiveloom trace <run_id> --verify
+hiveloom trace <run_id> --verify --json
 ```
 
 ## What to look for

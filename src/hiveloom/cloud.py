@@ -32,11 +32,12 @@ from pathlib import Path
 from typing import Any
 from urllib import error as urlerror
 from urllib import request as urlrequest
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import yaml
 
 from hiveloom.errors import HiveloomError
+from hiveloom.package import is_sensitive_path
 
 CONFIG_RELPATH = Path(".hiveloom") / "cloud.json"
 
@@ -90,6 +91,44 @@ def save_link(harness_dir: str | Path, link: Link) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """(scheme, host, port) with the scheme's default port filled in."""
+    split = urlsplit(url)
+    scheme = split.scheme.lower()
+    port = split.port if split.port is not None else _DEFAULT_PORTS.get(scheme)
+    return scheme, (split.hostname or "").lower(), port
+
+
+class _OriginPinningRedirectHandler(urlrequest.HTTPRedirectHandler):
+    """Follow a redirect only within the link's origin.
+
+    urllib re-sends the ``Authorization`` header on a followed redirect, so an
+    off-origin ``Location`` would hand the link token to another host (or
+    downgrade it to plain HTTP). Same-origin redirects are followed as usual.
+    """
+
+    def __init__(self, origin_url: str):
+        self._origin = _origin(origin_url)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A target whose origin can't be parsed is treated as off-origin.
+        try:
+            target = _origin(urljoin(req.full_url, newurl))
+            where = "{}://{}:{}".format(*target)
+        except Exception:
+            target, where = None, f"an unparseable location {newurl!r}"
+        if target != self._origin:
+            fp.close()
+            raise CloudError(
+                f"refusing to follow a redirect to {where} from the link "
+                "server — the link token is only sent to the configured host"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _request(
     link: Link,
     path: str,
@@ -104,7 +143,8 @@ def _request(
     request.add_header("Authorization", f"Bearer {link.token}")
     if data is not None:
         request.add_header("Content-Type", "application/json")
-    open_fn = opener or urlrequest.urlopen
+    # build_opener drops its default HTTPRedirectHandler when given a subclass.
+    open_fn = opener or urlrequest.build_opener(_OriginPinningRedirectHandler(url)).open
     try:
         with open_fn(request, timeout=_TIMEOUT) as response:
             return response.status, response.read()
@@ -162,6 +202,18 @@ def _extract_zip(harness_dir: Path, blob: bytes) -> int:
             target = (harness_dir / rel).resolve()
             if not target.is_relative_to(resolved_root):
                 raise CloudError(f"refusing zip entry escaping the harness dir: {info.filename}")
+            # The module promises pull never touches .hiveloom/ or .env*; enforce
+            # it here rather than trust the (open-protocol) server excluded them.
+            # Reuse the one canonical "never leaves the harness" predicate that
+            # packaging itself uses to build the zip, so the two sides agree —
+            # .env* except the shipped .env.example/.env.template templates, and
+            # .hiveloom/** (case-insensitive). Judging both the logical entry and
+            # the resolved one means neither a symlink nor a "sub/../.env" entry can
+            # route around the check.
+            if is_sensitive_path(rel) or is_sensitive_path(target.relative_to(resolved_root)):
+                raise CloudError(
+                    f"refusing zip entry for a protected local path: {info.filename}"
+                )
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(archive.read(info))
             written += 1

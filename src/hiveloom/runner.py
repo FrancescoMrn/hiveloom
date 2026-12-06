@@ -33,7 +33,7 @@ from hiveloom.package import resolve_trace_dir
 from hiveloom.playbooks import PlaybookManager, load_playbooks
 from hiveloom.private import RunBoundary
 from hiveloom.skills import load_skills
-from hiveloom.spec.loader import harness_path, load_spec, resolve_hooks
+from hiveloom.spec.loader import harness_path, load_spec, resolve_hooks, spec_warnings
 from hiveloom.tools.registry import build_registry
 from hiveloom.verify.builtin import build_verifiers
 
@@ -244,6 +244,7 @@ def dry_run(
             "model": spec.model.id,
             "provider": spec.model.provider,
             "runtime_config": runtime_config,
+            "warnings": spec_warnings(spec),
             "system": system,
             "messages": messages,
             "tools": registry.anthropic_payload(),
@@ -439,6 +440,7 @@ def run_harness(
                 # run to whichever upstream an aggregator picks, which shows up
                 # as model variance and is not.
                 params=spec.model.params,
+                reasoning=spec.model.reasoning,
             ),
             provider,
             providers=providers,
@@ -584,7 +586,10 @@ def _maybe_auto_propose(
         auto = spec.evolution.auto_propose
         if not auto.enabled:
             return
-        if result.status == "success":
+        friction = auto.friction_trigger
+        failed = result.status != "success"
+        # Only the friction gate can fire on a successful run.
+        if not failed and friction is None:
             return
         # A run inside an eval batch is a measurement in progress: drafting from
         # it would spend a strong-model call on partial evidence mid-batch. The
@@ -600,15 +605,38 @@ def _maybe_auto_propose(
         with Hive(hive_path) as hive:
             # One version for both: the gate must count what the report carries.
             version = spec_version_hash(spec, base)
+            # Both gates share one cooldown: the last trigger=auto proposal.
             since = last_auto_proposal_at(hive, spec.identity)
-            if hive.failure_count(spec.identity, since=since, version=version) < auto.min_failures:
+            elapsed_hours = (
+                None
+                if since is None
+                else (datetime.now(UTC) - datetime.fromisoformat(since)).total_seconds() / 3600
+            )
+
+            def cooled(hours: float) -> bool:
+                return elapsed_hours is None or elapsed_hours >= hours
+
+            fire = (
+                failed
+                and hive.failure_count(spec.identity, since=since, version=version)
+                >= auto.min_failures
+                and cooled(auto.cooldown_hours)
+            )
+            if not fire and friction is not None:
+                # The top-level cooldown is a floor: the trigger can only lengthen it.
+                cooldown = max(friction.cooldown_hours or 0.0, auto.cooldown_hours)
+                fire = cooled(cooldown) and (
+                    hive.friction_summary(
+                        spec.identity,
+                        category=friction.category,
+                        component=friction.component,
+                        since=since,
+                        version=version,
+                    )["events"]
+                    >= friction.min_events
+                )
+            if not fire:
                 return
-            if since is not None:
-                elapsed_hours = (
-                    datetime.now(UTC) - datetime.fromisoformat(since)
-                ).total_seconds() / 3600
-                if elapsed_hours < auto.cooldown_hours:
-                    return
 
             model = strong_model or build_strong_model(auto.model, base)
             report = analyze(
@@ -649,11 +677,24 @@ def run_result_payload(result: RunResult) -> dict[str, Any]:
         "status": result.status,
         "output": result.output,
         "turns": result.turns,
+        "compaction_calls": getattr(result, "compaction_calls", 0),
         "cost_usd": result.cost_usd,
+        # Whether this run's ``cost_usd`` was billed by a real provider or only
+        # estimated (e.g. local models): billed / estimated / mixed / none. Lives
+        # on the execution envelope, with a defensive default for a 1.0-era result
+        # shape that predates it.
+        "cost_source": (
+            result.execution.cost_source
+            if getattr(result, "execution", None) is not None
+            else "none"
+        ),
         "duration_seconds": result.duration_seconds,
         "run_id": result.run_id,
         "trace_path": result.trace_path,
         "reason": result.reason,
+        "warnings": list(getattr(result, "warnings", [])),
+        # Structural fakes (the workbench tests) predate the field.
+        "failure_kind": getattr(result, "failure_kind", ""),
         "artifacts": result.artifacts,
         "provider_calls": getattr(result, "provider_calls", []),
         "steps": [
@@ -697,6 +738,7 @@ def _apply_runtime_model_overrides(
         provider=provider_override or spec.model.provider,
         max_tokens=spec.model.max_tokens,
         temperature=spec.model.temperature,
+        reasoning=spec.model.reasoning,
         params=spec.model.params,
     )
     return spec.model_copy(update={"model": model})

@@ -19,8 +19,10 @@ from hiveloom.tools.builtin import (
 )
 from hiveloom.tools.registry import (
     FunctionTool,
+    Tool,
     ToolError,
     ToolRegistry,
+    ToolResult,
     build_registry,
     schema_from_function,
 )
@@ -171,16 +173,16 @@ def test_shell_allowlist_blocks_unlisted(tmp_path: Path):
 
 
 def test_shell_blocks_interpreters_and_dangerous_arguments(tmp_path: Path):
-    tool = ShellTool(tmp_path, allowed=["python", "find ."])
+    # A rule naming an interpreter fails when the tool is built, as it fails
+    # `hiveloom validate`; a dangerous argument the model appends to an
+    # extra-arguments rule is refused when it runs.
+    with pytest.raises(ToolError, match="'python'"):
+        ShellTool(tmp_path, allowed=["python", "find ."])
+    tool = ShellTool(tmp_path, allowed=[{"argv": ["ls"], "allow_extra_args": True}])
     registry = ToolRegistry()
     registry.register(tool)
-
-    interpreter = registry.dispatch(
-        ToolCall(id="1", name="shell", input={"command": "python -c pass"})
-    )
-    assert interpreter.is_error
     assert registry.dispatch(
-        ToolCall(id="2", name="shell", input={"command": "find . -exec echo {} ;"})
+        ToolCall(id="2", name="shell", input={"command": "ls -delete"})
     ).is_error
 
 
@@ -231,6 +233,7 @@ def test_dispatch_unknown_tool_is_error():
     registry = ToolRegistry()
     result = registry.dispatch(ToolCall(id="1", name="nope", input={}))
     assert result.is_error and "unknown tool" in result.content
+    assert not result.retryable
 
 
 def test_dispatch_inactive_tool_is_error(tmp_path: Path):
@@ -515,3 +518,391 @@ def test_a_code_tool_with_postponed_annotations_gets_its_typeddict_item_schema(t
     schema = schema_from_function(import_hook("t.py:apply", tmp_path))
     assert schema["properties"]["changes"]["items"] == {"$ref": "#/$defs/Change"}
     assert schema["$defs"]["Change"]["required"] == ["path", "value"]
+
+
+# --------------------------------------------------------------------------- #
+# Shell refusals tell the model what *is* allowed
+# --------------------------------------------------------------------------- #
+def test_shell_refusal_names_the_allowed_forms_of_the_same_command(tmp_path: Path):
+    tool = ShellTool(tmp_path, allowed=["ls workspace", "./check"])
+    with pytest.raises(ToolError) as refused:
+        tool.run(command="ls -la workspace")
+    message = str(refused.value)
+    assert "'ls -la workspace' is not in the allowlist" in message
+    assert "allowed forms of 'ls': `ls workspace`" in message
+    assert "exact argv" in message
+
+
+def test_shell_refusal_lists_the_allowlist_for_an_unknown_command(tmp_path: Path):
+    tool = ShellTool(
+        tmp_path,
+        allowed=["ls workspace", "./check", {"argv": ["echo"], "allow_extra_args": True}],
+    )
+    with pytest.raises(ToolError) as refused:
+        tool.run(command="cd workspace")
+    message = str(refused.value)
+    assert "'cd' is not in the allowlist" in message
+    assert "`ls workspace`, `./check`, `echo ...` (extra arguments allowed)" in message
+    # One rule allows extra arguments, so the refusal must not claim none do.
+    assert "no extra flags" not in message
+
+
+def test_shell_refusal_explains_that_a_pipe_is_not_a_command(tmp_path: Path):
+    tool = ShellTool(tmp_path, allowed=["ls workspace"])
+    with pytest.raises(ToolError, match="is not a command") as refused:
+        tool.run(command="ls workspace | head")
+    assert "run the first command alone" in str(refused.value)
+    # An operator glued to an argument is one shlex token, still not a command.
+    with pytest.raises(ToolError, match="is not a command"):
+        tool.run(command="ls workspace>out.txt")
+    # Inside a key=value argument the character is data, not an operator: the
+    # refusal is about the flag, so the pipe advice would mislead.
+    with pytest.raises(ToolError, match="allowlist") as flag:
+        tool.run(command="ls --format=a;b")
+    assert "is not a command" not in str(flag.value)
+    # The echoed command is bounded whichever branch answers it.
+    with pytest.raises(ToolError, match="allowlist"):
+        tool.run(command="ls " + "x" * 1000)
+    assert len(str(pytest.raises(ToolError, tool.run, command="ls " + "x" * 1000).value)) < 600
+    assert len(str(pytest.raises(ToolError, tool.run, command="y" * 1000).value)) < 600
+
+
+def test_shell_description_carries_the_allowlist(tmp_path: Path):
+    tool = ShellTool(
+        tmp_path,
+        allowed=["ls workspace", {"argv": ["echo"], "allow_extra_args": True}],
+    )
+    assert "`ls workspace`" in tool.description
+    assert "`echo ...` (extra arguments allowed)" in tool.description
+    assert "Pipes" in tool.description
+    assert "is not in the allowlist" not in tool.description
+
+    disabled = ShellTool(tmp_path, allowed=[])
+    assert "no command allowlist" in disabled.description
+
+
+def test_shell_output_puts_stderr_before_stdout_with_labels(tmp_path: Path):
+    (tmp_path / "present.txt").write_text("x", encoding="utf-8")
+    tool = ShellTool(tmp_path, allowed=["ls present.txt missing.txt"])
+    out = tool.run(command="ls present.txt missing.txt")
+    assert out.startswith("exit=")
+    assert not out.startswith("exit=0")
+    body = out.split("\n", 1)[1]
+    assert body.startswith("[stderr]\n")
+    assert "missing.txt" in body.split("[stdout]\n")[0]
+    assert body.split("[stdout]\n")[1].startswith("present.txt")
+
+    stderr_only = ShellTool(tmp_path, allowed=["ls missing.txt"]).run(command="ls missing.txt")
+    assert stderr_only.split("\n", 1)[1].startswith("[stderr]\n")
+    assert "[stdout]" not in stderr_only
+
+
+def test_shell_output_ignores_a_whitespace_only_stderr(tmp_path: Path):
+    script = tmp_path / "blank"
+    script.write_text("#!/bin/sh\necho >&2\necho out\n", encoding="utf-8")
+    script.chmod(0o755)
+    assert ShellTool(tmp_path, allowed=["./blank"]).run(command="./blank") == "exit=0\nout\n"
+
+
+def test_shell_warns_at_construction_about_a_missing_binary(tmp_path: Path, caplog):
+    (tmp_path / "check").write_text("#!/bin/sh\n", encoding="utf-8")  # not executable
+    with caplog.at_level("WARNING", logger="hiveloom.tools.builtin"):
+        ShellTool(
+            tmp_path,
+            allowed=["echo hi", "./check", "no-such-binary-hiveloom-xyz --version"],
+        )
+    assert "cannot start: ./check, no-such-binary-hiveloom-xyz" in caplog.text
+    assert "echo" not in caplog.text
+
+    caplog.clear()
+    (tmp_path / "check").chmod(0o755)
+    with caplog.at_level("WARNING", logger="hiveloom.tools.builtin"):
+        ShellTool(tmp_path, allowed=["echo hi", "./check"])
+    assert caplog.text == ""
+# Argument contract: required and unknown arguments are refused before a tool runs
+# --------------------------------------------------------------------------- #
+def test_dispatch_refuses_a_missing_required_argument(tmp_path: Path):
+    registry = ToolRegistry()
+    registry.register(FileWriteTool(tmp_path))
+
+    result = registry.dispatch(ToolCall(id="1", name="file_write", input={"path": "a.txt"}))
+
+    assert result.is_error and not result.retryable
+    assert "missing required argument(s): content" in result.content
+    assert not (tmp_path / "a.txt").exists()
+
+
+def test_dispatch_refuses_arguments_the_schema_does_not_declare(tmp_path: Path):
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    registry = ToolRegistry()
+    registry.register(FileReadTool(tmp_path))
+
+    result = registry.dispatch(
+        ToolCall(id="1", name="file_read", input={"path": "a.txt", "offset": 0, "limit": 10})
+    )
+
+    assert result.is_error and not result.retryable
+    assert "unknown argument(s): limit, offset (accepted: path)" in result.content
+
+
+def test_function_tool_defaults_stay_optional_and_extras_are_refused():
+    def search(query: str, limit: int = 3) -> str:
+        return f"{query}:{limit}"
+
+    registry = ToolRegistry()
+    registry.register(FunctionTool(search, "search", "Search.", []))
+
+    assert registry.dispatch(ToolCall(id="1", name="search", input={"query": "x"})).content == "x:3"
+    extra = registry.dispatch(ToolCall(id="2", name="search", input={"query": "x", "page": 2}))
+    assert extra.is_error
+    assert "unknown argument(s): page (accepted: query, limit)" in extra.content
+
+
+def test_run_context_is_never_taken_from_the_model():
+    def whoami(label: str, run_context: dict) -> str:
+        return f"{label}:{run_context.get('run_id', '')}"
+
+    def plain(label: str) -> str:
+        return label
+
+    registry = ToolRegistry()
+    registry.register(FunctionTool(whoami, "whoami", "Who.", []))
+    registry.register(FunctionTool(plain, "plain", "Plain.", []))
+
+    # A tool that asks for the context gets the runtime's, whatever the model sent.
+    forged = registry.dispatch(
+        ToolCall(id="1", name="whoami", input={"label": "x", "run_context": {"run_id": "evil"}}),
+        run_context={"run_id": "r1"},
+    )
+    assert forged.content == "x:r1"
+    # A tool that does not ask for it sees the key for what it is: undeclared.
+    stray = registry.dispatch(
+        ToolCall(id="2", name="plain", input={"label": "x", "run_context": {}})
+    )
+    assert stray.is_error and "unknown argument(s): run_context (accepted: label)" in stray.content
+
+
+class _Loose(Tool):
+    name = "loose"
+    description = "Takes anything."
+    tags: list[str] = []
+    input_schema = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "additionalProperties": True,
+    }
+
+    def run(self, **kwargs) -> str:
+        return ",".join(sorted(kwargs))
+
+
+def test_a_schema_that_allows_additional_properties_is_not_policed():
+    registry = ToolRegistry()
+    registry.register(_Loose())
+    result = registry.dispatch(ToolCall(id="1", name="loose", input={"a": "1", "b": "2"}))
+    assert not result.is_error and result.content == "a,b"
+
+
+def test_an_open_schema_keeps_the_json_schema_default():
+    # A remote MCP tool that never says additionalProperties decides for itself.
+    open_tool = _Loose()
+    open_tool.input_schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    registry = ToolRegistry()
+    registry.register(open_tool)
+    result = registry.dispatch(ToolCall(id="1", name="loose", input={"a": "1", "b": "2"}))
+    assert not result.is_error and result.content == "a,b"
+
+
+def test_a_code_tool_with_kwargs_still_accepts_extra_arguments():
+    def flexible(a: str, **opts) -> str:
+        return ",".join(sorted(opts))
+
+    registry = ToolRegistry()
+    registry.register(FunctionTool(flexible, "flexible", "Flexible.", []))
+    result = registry.dispatch(
+        ToolCall(id="1", name="flexible", input={"a": "x", "mode": "fast", "n": 1})
+    )
+    assert not result.is_error and result.content == "mode,n"
+    assert "additionalProperties" not in schema_from_function(flexible)
+
+
+# --------------------------------------------------------------------------- #
+# A tool error is a deterministic refusal unless the tool marks it transient
+# --------------------------------------------------------------------------- #
+class _Raising(Tool):
+    tags: list[str] = []
+    input_schema = {"type": "object", "properties": {}}
+
+    def __init__(self, name: str, exc: Exception):
+        self.name = name
+        self.description = name
+        self._exc = exc
+
+    def run(self, **_) -> str:
+        raise self._exc
+
+
+def test_tool_errors_are_not_retried_unless_marked_transient():
+    registry = ToolRegistry()
+    registry.register(_Raising("refusing", ToolError("not in the allowlist")))
+    registry.register(_Raising("flaky", ToolError("upstream timed out", retryable=True)))
+    registry.register(_Raising("crashing", RuntimeError("boom")))
+
+    refused = registry.dispatch(ToolCall(id="1", name="refusing", input={}))
+    assert refused.is_error and not refused.retryable
+    flaky = registry.dispatch(ToolCall(id="2", name="flaky", input={}))
+    assert flaky.is_error and flaky.retryable
+    crashed = registry.dispatch(ToolCall(id="3", name="crashing", input={}))
+    assert crashed.is_error and not crashed.retryable
+
+
+def test_a_returned_error_result_is_deterministic_unless_it_opts_in():
+    def lookup(key: str) -> ToolResult:
+        return ToolResult(content="record not found", is_error=True)
+
+    def fetch(key: str) -> ToolResult:
+        return ToolResult(content="upstream timed out", is_error=True, retryable=True)
+
+    registry = ToolRegistry()
+    registry.register(FunctionTool(lookup, "lookup", "Lookup.", []))
+    registry.register(FunctionTool(fetch, "fetch", "Fetch.", []))
+
+    missing = registry.dispatch(ToolCall(id="1", name="lookup", input={"key": "k"}))
+    assert missing.is_error and not missing.retryable
+    timed_out = registry.dispatch(ToolCall(id="2", name="fetch", input={"key": "k"}))
+    assert timed_out.is_error and timed_out.retryable
+
+
+def test_http_get_network_failures_are_transient(tmp_path: Path, monkeypatch):
+    from urllib import error as urlerror
+
+    from hiveloom.tools import builtin
+
+    monkeypatch.setattr(builtin, "_validate_public_http_url", lambda *a, **k: None)
+
+    class _Opener:
+        def __init__(self, exc: Exception):
+            self._exc = exc
+
+        def open(self, request, timeout=None):
+            raise self._exc
+
+    tool = HttpGetTool(tmp_path, hosts=["example.com"])
+    monkeypatch.setattr(
+        builtin.urlrequest, "build_opener", lambda *a: _Opener(urlerror.URLError("refused"))
+    )
+    with pytest.raises(ToolError) as refused:
+        tool.run(url="http://example.com/")
+    assert refused.value.retryable
+
+    monkeypatch.setattr(
+        builtin.urlrequest, "build_opener", lambda *a: _Opener(ConnectionResetError("reset"))
+    )
+    with pytest.raises(ToolError) as reset:
+        tool.run(url="http://example.com/")
+    assert reset.value.retryable
+
+    monkeypatch.setattr(
+        builtin.urlrequest, "build_opener", lambda *a: _Opener(ValueError("bad redirect"))
+    )
+    with pytest.raises(ToolError) as invalid:
+        tool.run(url="http://example.com/")
+    assert not invalid.value.retryable
+
+
+# --------------------------------------------------------------------------- #
+# file_read says what it found when it is not a readable file
+# --------------------------------------------------------------------------- #
+def test_file_read_names_a_broken_symlink(tmp_path: Path):
+    (tmp_path / "link.txt").symlink_to("missing.txt")
+    with pytest.raises(ToolError, match=r"broken symlink: link.txt \(its target does not exist\)"):
+        FileReadTool(tmp_path).run(path="link.txt")
+
+
+def test_file_read_on_a_directory_lists_its_entries(tmp_path: Path):
+    src = tmp_path / "src"
+    (src / "pkg").mkdir(parents=True)
+    (src / "b.py").write_text("b", encoding="utf-8")
+    (src / "a.py").write_text("a", encoding="utf-8")
+    (src / ".env").write_text("SECRET=1", encoding="utf-8")
+    (src / "__pycache__").mkdir()
+
+    with pytest.raises(ToolError) as info:
+        FileReadTool(tmp_path).run(path="src")
+
+    assert str(info.value) == "'src' is a directory, not a file. Entries: a.py, b.py, pkg/"
+
+
+def test_file_read_on_a_directory_still_lists_an_entry_it_cannot_resolve(tmp_path: Path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.py").write_text("a", encoding="utf-8")
+    (src / "loop").symlink_to("loop")
+
+    with pytest.raises(ToolError) as info:
+        FileReadTool(tmp_path).run(path="src")
+
+    assert str(info.value) == "'src' is a directory, not a file. Entries: a.py, loop"
+
+
+def test_file_read_on_a_large_directory_cuts_the_listing(tmp_path: Path):
+    big = tmp_path / "big"
+    big.mkdir()
+    for i in range(23):
+        (big / f"f{i:02d}.txt").write_text("x", encoding="utf-8")
+
+    with pytest.raises(ToolError) as info:
+        FileReadTool(tmp_path).run(path="big")
+
+    message = str(info.value)
+    assert "f00.txt, f01.txt" in message and "f19.txt" in message
+    assert "f20.txt" not in message and message.endswith("(+3 more)")
+
+
+def _failing_script(tmp_path: Path, name: str, stderr: str, exit_code: int = 1) -> ShellTool:
+    script = tmp_path / name
+    script.write_text(f"#!/bin/sh\necho '{stderr}' >&2\nexit {exit_code}\n", encoding="utf-8")
+    script.chmod(0o755)
+    return ShellTool(
+        tmp_path, allowed=[f"./{name}"], confinement=ConfinementConfig(max_memory_mb=512)
+    )
+
+
+def test_shell_hints_at_the_memory_limit_on_an_allocation_failure(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("hiveloom.tools.builtin._MEMORY_LIMIT_APPLIES", True)
+    out = _failing_script(tmp_path, "oom", "Out of memory: Cannot allocate Wasm memory").run(
+        command="./oom"
+    )
+    assert "exit=1" in out
+    assert "allocation failure" in out and "confinement.max_memory_mb is 512 MiB" in out
+    # The messages V8 and a C++ runtime print when the limit bites count too.
+    wasm = _failing_script(
+        tmp_path, "wasm", "RangeError: WebAssembly.Memory(): could not allocate memory"
+    )
+    assert "max_memory_mb" in wasm.run(command="./wasm")
+    native = _failing_script(tmp_path, "native", "terminate called after throwing std::bad_alloc")
+    assert "max_memory_mb" in native.run(command="./native")
+
+    unlimited = ShellTool(
+        tmp_path, allowed=["./oom"], confinement=ConfinementConfig(max_memory_mb=0)
+    )
+    assert "max_memory_mb" not in unlimited.run(command="./oom")
+
+    # A command that exited 0 did not die of it, whatever stderr says.
+    survived = _failing_script(tmp_path, "survived", "warning: out of memory once", exit_code=0)
+    assert "max_memory_mb" not in survived.run(command="./survived")
+
+    # A failing test suite that *prints* the phrase on stdout is not an
+    # allocation failure; only stderr counts.
+    chatty = tmp_path / "chatty"
+    chatty.write_text("#!/bin/sh\necho 'expected: out of memory'\nexit 1\n", encoding="utf-8")
+    chatty.chmod(0o755)
+    tool = ShellTool(
+        tmp_path, allowed=["./chatty"], confinement=ConfinementConfig(max_memory_mb=512)
+    )
+    assert "max_memory_mb" not in tool.run(command="./chatty")
+
+    # Where the kernel refuses the limit (macOS), the setting cannot be the
+    # cause, and the note would point the operator at a knob that does nothing.
+    monkeypatch.setattr("hiveloom.tools.builtin._MEMORY_LIMIT_APPLIES", False)
+    assert "max_memory_mb" not in _failing_script(tmp_path, "oom2", "ENOMEM").run(command="./oom2")

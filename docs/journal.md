@@ -94,6 +94,19 @@ provider-reported model identities separate; sums provider-call usage; labels
 cost as billed, estimated, or mixed; and records whether verification passed
 on the first output, recovered, failed, or never ran.
 
+`turns` counts the model calls the loop made to act, and `loop.max_turns`
+bounds exactly those; `compaction_calls` counts the summarization calls
+compaction made on the side, which are journaled and costed like any model call
+but never spend a turn. A compaction call is labelled with the number of act
+turns completed before it, the same `turn` as the act call that follows it, so
+`phase` is what tells the two apart.
+
+A `context_budget_default` event right after `run_started` means the harness
+left `context.max_input_tokens` at the schema default while the model's
+`models.yaml` entry declares a larger `context_window`; the same text reaches
+`RunResult.warnings` and the CLI. Compaction then fires on a 30,000-token
+budget inside a 200,000-token window until someone sets the budget on purpose.
+
 `behavior_hash` is the current name of the harness version hash inside this
 public envelope. `schema_version` reflects the canonical harness document
 field. Legacy documents using `version` load with the same meaning and migrate
@@ -172,6 +185,19 @@ backend that was actually available on the machine. A spec asking for
 which one ran, so "these processes were isolated" is a checkable claim about a
 particular run rather than a property of the configuration. See
 [Process confinement](spec.md#process-confinement).
+
+### Invalid tool arguments
+
+OpenAI-compatible providers keep `ToolCall.arguments_error` when they normalize malformed
+arguments to an empty object: `invalid_json` for an unreadable JSON string, or `not_object` for
+a value that is not an argument object. A valid empty object has no error. The original malformed
+payload is not retained.
+
+For dispatched calls, `tool_call.payload.arguments_error` carries the nonempty diagnostic in
+both sequential and parallel execution. Valid calls keep the existing event shape. This field
+describes provider input, even if a hook later repairs the arguments; it does not change tool
+execution or classify calls blocked before dispatch. Evaluators can count malformed calls
+without treating every empty argument object as malformed.
 
 ### Spilled tool results
 
@@ -435,6 +461,7 @@ not disappear behind the final status:
 hiveloom friction list ./h --category output_validation --recovered true --json
 hiveloom friction list ./h --model qwen3.5-9b --since 2026-08-01T00:00:00Z --json
 hiveloom stats ./h --include-friction --json
+hiveloom stats ./h --include-friction --friction-by-component --json
 ```
 
 Each record names its run, journal sequence, category, phase, attempt,

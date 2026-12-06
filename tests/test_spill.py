@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -117,6 +118,60 @@ def _stored_objects(trace_path) -> list[Path]:
 
 def test_a_result_within_budget_is_not_spilled(tmp_path: Path):
     assert _store(tmp_path).spill(tool="t", content="small") is None
+
+
+def test_identical_content_reuses_the_handle(tmp_path: Path):
+    store = _store(tmp_path)
+
+    first = store.spill(tool="ls", content="x" * 500)
+    again = store.spill(tool="ls", content="x" * 500)
+    other = store.spill(tool="ls", content="y" * 500)
+
+    assert again.handle == first.handle and again.preview == first.preview
+    assert again.sha256 == first.sha256 and again.total_bytes == first.total_bytes
+    assert other.handle != first.handle
+    assert sorted(store.handles) == sorted({first.handle, other.handle})
+    assert first.path.read_text(encoding="utf-8") == "x" * 500
+
+
+def test_identical_content_from_another_tool_gets_its_own_handle(tmp_path: Path):
+    store = _store(tmp_path)
+
+    listed = store.spill(tool="ls", content="x" * 500)
+    fetched = store.spill(tool="http_get", content="x" * 500)
+
+    assert fetched.handle != listed.handle
+    assert json.loads(fetched.path.with_suffix(".json").read_text())["tool"] == "http_get"
+
+
+def test_derived_objects_are_never_shared_with_plain_results(tmp_path: Path):
+    store = _store(tmp_path)
+    source = store.spill(tool="ls", content="z" * 500)
+
+    derived = store.spill(
+        tool="transform", content="w" * 500, derived_from=source.handle, op="grep"
+    )
+    plain = store.spill(tool="ls", content="w" * 500)
+    derived_again = store.spill(
+        tool="transform", content="w" * 500, derived_from=source.handle, op="grep"
+    )
+
+    assert plain.handle != derived.handle
+    assert derived_again.handle not in {derived.handle, plain.handle}
+    derived_sidecar = json.loads(derived.path.with_suffix(".json").read_text())
+    plain_sidecar = json.loads(plain.path.with_suffix(".json").read_text())
+    assert derived_sidecar["derived_from"] == source.handle
+    assert "derived_from" not in plain_sidecar
+
+
+def test_a_handle_whose_body_is_gone_is_not_reused(tmp_path: Path):
+    store = _store(tmp_path)
+    first = store.spill(tool="ls", content="v" * 500)
+    first.path.unlink()
+
+    again = store.spill(tool="ls", content="v" * 500)
+
+    assert again.handle != first.handle and again.path.is_file()
 
 
 def test_a_preview_keeps_the_head_and_the_tail(tmp_path: Path):
@@ -561,7 +616,8 @@ def test_search_does_not_load_the_object_into_memory(tmp_path: Path):
     assert "1 match(es)" in store.search(record.handle, "FOUND")
     after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # Peak RSS may not fall, but searching an 8 MB object must not add 8 MB.
-    assert after - before < 4 * 1024  # KiB on Linux
+    rss_bytes = (after - before) * (1 if sys.platform == "darwin" else 1024)
+    assert rss_bytes < 4 * 1024 * 1024
 
 
 def test_a_query_matching_everything_stops_counting(tmp_path: Path):
@@ -976,3 +1032,19 @@ def test_raw_grep_refuses_rather_than_truncates(tmp_path):
 
     with pytest.raises(SpillError, match="matched more than 10 lines"):
         store.transform(handle, "grep", {"pattern": "ERROR", "raw": True, "max_matches": 10})
+
+
+def test_the_spill_marker_offers_transform_result_when_transforms_are_on(tmp_path: Path):
+    record = _store(tmp_path).spill(tool="t", content="x" * 500)
+    assert 'transform_result(handle="' in record.preview
+    assert 'op="grep"' in record.preview
+
+
+def test_the_spill_marker_omits_transform_result_when_transforms_are_off(tmp_path: Path):
+    config = ToolResultsConfig(
+        max_inline_bytes=200, preview_head_bytes=20, preview_tail_bytes=10, transforms=False
+    )
+    store = SpillStore(tmp_path / "spill", run_id="run_1", config=config)
+    record = store.spill(tool="t", content="x" * 500)
+    assert "transform_result" not in record.preview
+    assert "search_tool_result" in record.preview

@@ -26,10 +26,14 @@ from hiveloom.evals import (
     resolve_eval_spec,
     run_scorers,
 )
-from hiveloom.execution import RunExecutionEnvelope, VerificationSummary
+from hiveloom.execution import (
+    ModelCallIdentity,
+    RunExecutionEnvelope,
+    VerificationSummary,
+)
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.journal import read_events
-from hiveloom.logging.trace import spec_version_hash
+from hiveloom.logging.trace import TraceRedactor, spec_version_hash
 from hiveloom.loop.agent_loop import RunResult
 from hiveloom.models.capabilities import (
     ModelProbeResult,
@@ -77,6 +81,9 @@ class EvalCell(BaseModel):
     requested_model: str = ""
     effective_provider: str | None = None
     effective_model: str | None = None
+    # Per-call model identity copied from the run envelope; None when the run
+    # did not report it (and omitted from the manifest, like case_ids).
+    call_models: list[ModelCallIdentity] | None = None
     execution_fingerprint: str = ""
     duration_ms: int = 0
     cost_usd: float = 0.0
@@ -87,6 +94,8 @@ class EvalCell(BaseModel):
     error_phase: str = ""
     error_type: str = ""
     error: str = ""
+    # RunResult.failure_kind of a run that ended as "error"; "" otherwise.
+    failure_kind: str = ""
     started_at: str | None = None
     finished_at: str | None = None
 
@@ -164,11 +173,24 @@ def _save_manifest(manifest: EvalManifest, lock: threading.Lock) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # case_ids is written only when a run was restricted, so a manifest of a
         # whole-eval run stays readable by releases that predate the field.
-        exclude = {"case_ids"} if manifest.case_ids is None else None
-        atomic_write_text(path, manifest.model_dump_json(indent=2, exclude=exclude) + "\n")
+        # A cell's call_models is likewise written only when it was reported.
+        exclude: dict[str, Any] = {}
+        if manifest.case_ids is None:
+            exclude["case_ids"] = True
+        unreported = {
+            index: {"call_models"}
+            for index, cell in enumerate(manifest.cells)
+            if cell.call_models is None
+        }
+        if unreported:
+            exclude["cells"] = unreported
+        atomic_write_text(
+            path, manifest.model_dump_json(indent=2, exclude=exclude or None) + "\n"
+        )
         with Hive() as hive:
-            hive.upsert_eval_manifest(manifest.model_dump(mode="json", exclude=exclude),
-                                      str(path))
+            hive.upsert_eval_manifest(
+                manifest.model_dump(mode="json", exclude=exclude or None), str(path)
+            )
 
 
 def _case_key(case: EvalCase) -> str:
@@ -196,6 +218,7 @@ def _resolve_model(
         max_tokens=harness.model.max_tokens,
         temperature=harness.model.temperature,
         params=harness.model.params,
+        reasoning=harness.model.reasoning,
     )
 
 
@@ -293,6 +316,7 @@ def _result_from_trace(path: str | Path) -> RunResult | None:
             for value in payload.get("verdicts") or []
         ],
         reason=str(payload.get("reason") or ""),
+        failure_kind=str(payload.get("failure_kind") or ""),
         artifacts=list(payload.get("artifacts") or []),
         provider_calls=list(payload.get("provider_calls") or []),
         execution=(
@@ -301,6 +325,23 @@ def _result_from_trace(path: str | Path) -> RunResult | None:
             else None
         ),
     )
+
+
+def _result_path(manifest: EvalManifest, cell: EvalCell) -> Path:
+    # Keep payloads out of the public manifest and Hive index. A deterministic
+    # path also survives interruption between writing the result and manifest.
+    return _eval_dir(manifest.eval_run_id) / "results" / f"{_digest(cell.cell_id)}.json"
+
+
+def _save_result(manifest: EvalManifest, cell: EvalCell, result: RunResult) -> None:
+    redaction = load_spec(manifest.harness_path).logging.redact
+    redactor = TraceRedactor(
+        patterns=redaction.patterns, keys=redaction.keys, paths=redaction.paths
+    )
+    payload = redactor.redact(result.model_dump(mode="json"))
+    path = _result_path(manifest, cell)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(payload, allow_nan=False, indent=2) + "\n")
 
 
 def _default_execute(
@@ -331,15 +372,28 @@ def _default_execute(
 def _apply_result(cell: EvalCell, result: RunResult) -> None:
     cell.run_id = result.run_id or cell.run_id
     cell.run_status = result.status
+    cell.error_phase = ""
+    cell.error_type = ""
+    cell.error = ""
+    cell.failure_kind = result.failure_kind
     cell.trace_path = result.trace_path or ""
     cell.trace_disabled = not bool(result.trace_path)
     cell.duration_ms = round(result.duration_seconds * 1000)
     cell.cost_usd = result.cost_usd
+    # Never let an earlier attempt's identity describe this result: a result
+    # without an envelope must read as modelless, not as the previous model.
+    cell.requested_provider = ""
+    cell.requested_model = ""
+    cell.effective_provider = None
+    cell.effective_model = None
+    cell.call_models = None
+    cell.execution_fingerprint = ""
     if result.execution is not None:
         cell.requested_provider = result.execution.requested_provider
         cell.requested_model = result.execution.requested_model
         cell.effective_provider = result.execution.effective_provider
         cell.effective_model = result.execution.effective_model
+        cell.call_models = result.execution.call_models
         cell.execution_fingerprint = result.execution.execution_fingerprint
         cell.duration_ms = result.execution.duration_ms
         cell.cost_usd = result.execution.cost_usd
@@ -399,8 +453,24 @@ def _run_one_cell(
     spec: EvalSpec,
     execute: CellExecutor,
     lock: threading.Lock,
+    started: set[str],
 ) -> None:
-    recovered = _result_from_trace(cell.trace_path) if cell.trace_path else None
+    result_path = _result_path(manifest, cell)
+    if result_path.exists():
+        # An invalid checkpoint is an error, not permission to bill another run
+        # or silently discard callback artifacts by falling back to the trace.
+        try:
+            recovered = RunResult.model_validate_json(result_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            with lock:
+                cell.status = "infrastructure_error"
+                cell.error_phase = "recovery"
+                cell.error_type = "InvalidCheckpoint"
+                cell.error = "restore a valid result checkpoint before resuming this cell"
+            _save_manifest(manifest, lock)
+            return
+    else:
+        recovered = _result_from_trace(cell.trace_path) if cell.trace_path else None
     if recovered is not None:
         with lock:
             _apply_result(cell, recovered)
@@ -431,13 +501,22 @@ def _run_one_cell(
     maximum_attempts = manifest.infrastructure_retries + 1
     while cell.infrastructure_attempts < maximum_attempts:
         with lock:
+            # A worker that outlives an interrupt (its provider call was
+            # abandoned, not stopped) must not start another attempt.
+            if manifest.status != "running":
+                return
+            started.add(cell.cell_id)
             cell.infrastructure_attempts += 1
-            attempt = cell.infrastructure_attempts
+            # Numbered by run ids issued, not attempts charged: an interrupted
+            # attempt keeps its id (its trace exists) without being charged,
+            # and the next run must not reuse that id.
+            ordinal = len(cell.attempt_run_ids) + 1
             base_run_id = f"{manifest.eval_run_id}_{cell.cell_id[:12]}"
-            cell.run_id = base_run_id if attempt == 1 else f"{base_run_id}-a{attempt}"
+            cell.run_id = base_run_id if ordinal == 1 else f"{base_run_id}-a{ordinal}"
             cell.attempt_run_ids.append(cell.run_id)
             cell.trace_path = str(Path(manifest.trace_root) / f"{cell.run_id}.jsonl")
             cell.trace_disabled = False
+            cell.call_models = None
             cell.status = "running"
             cell.started_at = cell.started_at or _now()
             cell.error_phase = ""
@@ -452,13 +531,18 @@ def _run_one_cell(
                 result = recovered
             else:
                 with lock:
+                    if manifest.status != "running":
+                        return  # an abandoned call failing late is not an error
                     cell.status = "infrastructure_error"
                     cell.error_phase = "execution"
                     cell.error_type = type(exc).__name__
                     cell.error = str(exc)[:1000]
                 _save_manifest(manifest, lock)
                 continue
+        _save_result(manifest, cell, result)
         with lock:
+            if manifest.status != "running":
+                return  # abandoned by an interrupt: resume recovers it from the trace
             _apply_result(cell, result)
         _save_manifest(manifest, lock)
         try:
@@ -487,6 +571,31 @@ def _case_map(cases: list[EvalCase]) -> dict[str, EvalCase]:
     return {_case_key(case): case for case in cases}
 
 
+def _record_interrupt(
+    manifest: EvalManifest, started: set[str], lock: threading.Lock
+) -> None:
+    """Return the cells this process started to pending, charging no attempt.
+
+    The attempt was charged before ``execute`` started, so an operator's Ctrl-C
+    would otherwise count against ``infrastructure_retries`` on resume. The run
+    id stays on the cell: its trace exists, and resume recovers a result from
+    it if the run finished anyway. No new status is introduced, so the manifest
+    stays readable by older releases; the error fields say what happened. A cell
+    an earlier crash left ``running`` keeps its charge: it is not in ``started``.
+    """
+    with lock:
+        for cell in manifest.cells:
+            if cell.status != "running" or cell.cell_id not in started:
+                continue
+            cell.status = "pending"
+            cell.infrastructure_attempts -= 1
+            cell.error_phase = "interrupted"
+            cell.error_type = "KeyboardInterrupt"
+            cell.error = "interrupted before the run finished"
+        manifest.status = "incomplete"
+    _save_manifest(manifest, lock)
+
+
 def _run_pending(
     manifest: EvalManifest,
     spec: EvalSpec,
@@ -502,9 +611,13 @@ def _run_pending(
     if max_cells is not None:
         eligible = eligible[:max_cells]
     lock = threading.Lock()
-    manifest.status = "running"
-    _save_manifest(manifest, lock)
-    with ThreadPoolExecutor(max_workers=manifest.concurrency) as pool:
+    started: set[str] = set()
+    # Not a ``with`` block: its exit waits for every worker, and on an
+    # interrupt the cell in flight may be minutes into a provider call.
+    pool = ThreadPoolExecutor(max_workers=manifest.concurrency)
+    try:
+        manifest.status = "running"
+        _save_manifest(manifest, lock)
         futures = [
             pool.submit(
                 _run_one_cell,
@@ -514,11 +627,24 @@ def _run_pending(
                 spec,
                 execute,
                 lock,
+                started,
             )
             for cell in eligible
         ]
         for future in futures:
             future.result()
+    except KeyboardInterrupt:
+        # Only this thread sees the interrupt. The workers cannot be stopped
+        # mid call, but the queued cells must not start, and what was running
+        # is recorded so resume neither charges it nor repeats finished work.
+        pool.shutdown(wait=False, cancel_futures=True)
+        _record_interrupt(manifest, started, lock)
+        raise
+    except BaseException:
+        # Any other failure waits for the workers, as the ``with`` block did.
+        pool.shutdown()
+        raise
+    pool.shutdown()
     manifest.status = (
         "completed"
         if all(cell.status == "completed" for cell in manifest.cells)
@@ -617,9 +743,15 @@ def resume_eval(
     model_probe: ModelProbeResult | None = None,
     approve_trust=None,
     max_cells: int | None = None,
+    infrastructure_retries: int | None = None,
 ) -> EvalManifest:
     """Resume only unfinished cells after revalidating every content identity."""
     manifest = load_eval_manifest(eval_run_id)
+    if infrastructure_retries is not None:
+        if type(infrastructure_retries) is not int or not 0 <= infrastructure_retries <= 20:
+            raise ValueError("infrastructure retries must be an integer between 0 and 20")
+        if infrastructure_retries < manifest.infrastructure_retries:
+            raise ValueError("infrastructure retries cannot decrease the recorded ceiling")
     validated, cases = resolve_eval_spec(
         manifest.eval_spec_path, approve_trust=approve_trust
     )
@@ -644,6 +776,10 @@ def resume_eval(
         case = current.get(cell.case_key)
         if case is None or _case_digest(case) != cell.case_digest:
             raise ValueError("eval case identity changed; refusing resume")
+    if infrastructure_retries is not None:
+        # An absolute lifetime ceiling makes repeated resume requests idempotent.
+        # Keep every attempt ID and let checkpoint recovery precede execution.
+        manifest.infrastructure_retries = infrastructure_retries
     return _run_pending(
         manifest,
         validated.spec,

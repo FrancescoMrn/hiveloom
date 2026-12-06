@@ -10,6 +10,13 @@ whole spec and rolls back on error, and the contract is machine-emittable
 (`hiveloom schema --json`). This file is the entry point for an agent driving
 the library; humans should start at [README.md](README.md).
 
+A task can start as a loose problem and example requests. Build a first
+harness, then use an eval or concepts-mode research to make acceptance criteria
+explicit. The director explores candidates using accumulated run evidence; the
+engine measures them, confirms on sealed cases, and queues a reviewable change.
+New runs and real-world outcome labels inform later cycles. Improvement must
+be measured; neither a passing shape check nor another iteration guarantees it.
+
 ## Ground rules
 
 1. **Never hand-edit `harness.yaml`.** Construct via `init`/`add`/`set`/
@@ -17,7 +24,8 @@ the library; humans should start at [README.md](README.md).
    `migrate`. These paths validate and roll back — hand edits bypass that.
 2. **Always pass `--json`** and branch on the result and the exit code:
    `0` success · `1` verify failed · `2` guardrail halt · `3` spec/validation
-   error · `4` runtime error.
+   error · `4` runtime error · `130` `eval run`/`eval resume` interrupted (run
+   `eval resume`).
 3. **The catalog is the truth for builtin and extension-registered entries.**
    If `hiveloom catalog <kind>` doesn't list one, it doesn't exist. Check
    `hiveloom extensions` — installed packs may have widened the catalog. MCP

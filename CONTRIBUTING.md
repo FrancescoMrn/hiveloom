@@ -20,8 +20,8 @@ Use the CLI construction commands when changing a harness. They validate and
 roll back invalid mutations:
 
 ```bash
-uv run hiveloom validate tests/fixtures/harnesses/example-summarizer
-uv run hiveloom run tests/fixtures/harnesses/example-summarizer --input notes.txt --dry-run
+uv run hiveloom validate tests/fixtures/harnesses/example-summarizer --json
+uv run hiveloom run tests/fixtures/harnesses/example-summarizer --input-file tests/fixtures/harnesses/example-summarizer/notes.txt --dry-run --json
 ```
 
 The demo harnesses in `harnesses/` are ordinary committed folders, each
@@ -78,13 +78,45 @@ Building needs the Node toolchain (22+), which lives entirely under
 `devtools/ui/`.
 
 ```sh
-scripts/build_workbench.sh            # compiles the frontend, then builds sdist + wheel
-scripts/build_workbench.sh --check    # also installs the wheel and checks it serves
+scripts/build_workbench.sh            # compiles the frontend and packs the npm tarball
+scripts/build_workbench.sh --check    # also installs the tarball and checks UI + API
 ```
 
-CI runs that same script on every pull request (the `workbench` job), so a
+CI runs that same script when a pull request affects the workbench (the `workbench` job), so a
 TypeScript error or a wheel that ships no bundle fails the PR rather than the
 release.
+
+## Continuous integration
+
+CI runs once per pull-request update, against the proposed merge result.
+Branch pushes do not launch a second copy, and a newer update cancels older
+work for the same PR. A merge queue or **Actions → CI → Run workflow** runs
+all checks; use that manual option to validate a branch without a PR. Direct
+pushes to `main`, `develop`, or release branches do not run routine CI, so use
+the PR flow or explicitly request a manual run.
+
+The lint job always checks the lockfile, Python style, version wiring, and CI
+routing. It selects expensive jobs from the entire PR diff against its base, including
+deleted paths. A docs edit on an existing code PR still checks that PR's code. Unknown paths or an unreadable diff run all checks.
+
+| Changes in the PR | Additional checks |
+|---|---|
+| Runtime, dependency configuration, or CI workflows | Python 3.11–3.13 tests, distribution QA, workbench |
+| Tests or demo harnesses | Python tests and installed-wheel example QA |
+| Workbench frontend or npm dependencies | Workbench typecheck, frontend tests, bundle and launcher smoke |
+| Workbench Python API or copilot code | Python tests and workbench |
+| Repository guides, skills, README, or docs | Distribution build, packaged guidance and installed-wheel QA |
+| Changelog, contribution policy, or other listed repository metadata | Lint and CI-routing checks |
+
+All supported Python versions still run the full suite when applicable.
+Only Python 3.12 collects branch coverage, enforcing the existing 85% minimum;
+the other versions check compatibility without coverage instrumentation.
+The installed-wheel QA already validates and dry-runs every demo and fixture,
+so there is no separate duplicate harness-validation job. Jobs have timeouts
+and test runs report the slowest cases to help diagnose future delays.
+
+Release-tag workflows keep their independent verification before building or
+publishing. The weekly dependency audit remains separate from routine PR CI.
 
 ## Pull requests
 
@@ -102,6 +134,11 @@ version `dynamic` and hatchling reads it from there, so the distribution can
 never be published under a version the runtime disagrees with. Record notable changes in [CHANGELOG.md](CHANGELOG.md) under an
 `[Unreleased]` heading as part of the same pull request. Build release
 artifacts with `uv build` and validate a harness package before publishing.
+
+The current [1.4.0 readiness record](docs/release-1.4.0.md) lists validation,
+branch dispositions, and the remaining publication steps. Preparing a release
+branch does not tag or publish it. The operator merges to `develop` and then
+`main`, sets the actual changelog release date, and creates the matching tag.
 
 Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 

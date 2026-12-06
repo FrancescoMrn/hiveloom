@@ -19,6 +19,7 @@ from hiveloom.evolve.evolver import (
     CodeChange,
     MutationProposal,
     ProposalError,
+    ProseChange,
     YamlChange,
     apply_proposal,
     build_evolve_prompt,
@@ -713,6 +714,176 @@ def test_apply_code_change_requires_approval(tmp_path: Path):
     assert applied.applied_code == ["validators/check.py"]
     assert (harness / "validators" / "check.py.bak").exists()
     assert "return {'passed': True}" in (harness / "validators" / "check.py").read_text()
+
+
+def test_playbook_prompt_uses_separate_prose_approval(tmp_path: Path):
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    prompt = harness / "playbooks" / "targeting.md"
+    before = prompt.read_text()
+    proposal = MutationProposal(
+        prose_changes=[
+            ProseChange(
+                file="playbooks/targeting.md",
+                source="# Targeting\n\nUse verified candidates only.\n",
+                rationale="ground the shortlist",
+            )
+        ]
+    )
+
+    # Silence is refusal: no approver leaves the prompt pending and unbumped.
+    pending = apply_proposal(harness, proposal)
+    assert pending.pending_prose == ["playbooks/targeting.md"]
+    assert pending.applied_prose == []
+    assert pending.changed is False
+    assert prompt.read_text() == before
+
+    # A code approver never applies prose.
+    code_only = apply_proposal(harness, proposal, approve_code=lambda _change: True)
+    assert code_only.applied_prose == []
+    assert code_only.pending_prose == ["playbooks/targeting.md"]
+    assert prompt.read_text() == before
+
+    applied = apply_proposal(harness, proposal, approve_prose=lambda _change: True)
+    assert applied.applied_prose == ["playbooks/targeting.md"]
+    assert applied.applied_code == []
+    assert applied.changed is True
+    assert applied.counter == 1
+    assert "verified candidates" in prompt.read_text()
+    assert applied.old_version_hash != applied.new_version_hash
+
+
+def test_gate_rejects_undeclared_prose_and_reclassifies_legacy_prompt_code(
+    tmp_path: Path,
+):
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    spec = load_spec(harness)
+    result = gate(
+        spec,
+        MutationProposal(
+            code_changes=[
+                CodeChange(file="playbooks/targeting.md", source="# replacement\n")
+            ],
+            prose_changes=[
+                ProseChange(file="notes/undeclared.md", source="# not a prompt\n")
+            ],
+        ),
+    )
+
+    assert result.code_changes == []
+    assert [change.file for change in result.prose_changes] == [
+        "playbooks/targeting.md"
+    ]
+    assert result.rejected == [
+        {
+            "path": "notes/undeclared.md",
+            "reason": "prose changes may only target declared playbook prompt files",
+        }
+    ]
+
+
+def test_gate_rejects_prose_aimed_at_a_playbook_hook(tmp_path: Path):
+    """A hook file is executable even when a playbook declares it: prose can
+    never reach it, so a prose approver cannot smuggle code in."""
+    harness = _harness(tmp_path)
+    construct.add_playbook(
+        harness,
+        name="targeting",
+        description="Find candidates.",
+        on_enter="hooks/targeting.py:on_enter",
+    )
+    result = gate(
+        load_spec(harness),
+        MutationProposal(
+            prose_changes=[ProseChange(file="hooks/targeting.py", source="# executable\n")]
+        ),
+    )
+
+    assert result.prose_changes == []
+    assert result.rejected == [
+        {
+            "path": "hooks/targeting.py",
+            "reason": "prose changes may only target declared playbook prompt files",
+        }
+    ]
+
+
+def test_playbook_hook_never_uses_prose_approval(tmp_path: Path):
+    harness = _harness(tmp_path)
+    construct.add_playbook(
+        harness,
+        name="targeting",
+        description="Find candidates.",
+        on_enter="hooks/targeting.py:on_enter",
+    )
+    target = harness / "hooks" / "targeting.py"
+    before = target.read_text()
+    proposal = MutationProposal(
+        code_changes=[CodeChange(file="hooks/targeting.py", source="# executable\n")]
+    )
+
+    result = apply_proposal(
+        harness,
+        proposal,
+        approve_prose=lambda _change: True,
+    )
+    assert result.pending_code == ["hooks/targeting.py"]
+    assert result.applied_prose == []
+    assert result.changed is False
+    assert target.read_text() == before
+
+
+def test_apply_rollback_restores_prose_and_code_together(tmp_path: Path, monkeypatch):
+    """One snapshot covers YAML, code, and prose: a failure after all three
+    were written puts every one of them back."""
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    yaml_before = (harness / "harness.yaml").read_text()
+    prompt = harness / "playbooks" / "targeting.md"
+    prompt_before = prompt.read_text()
+
+    def boom(_path):
+        raise SpecError("hook failed to import")
+
+    monkeypatch.setattr(evolver_mod, "validate_harness", boom)
+    with pytest.raises(SpecError, match="hook failed to import"):
+        apply_proposal(
+            harness,
+            MutationProposal(
+                yaml_changes=[YamlChange(path="loop.max_turns", value=9)],
+                code_changes=[CodeChange(file="validators/new.py", source="# fresh\n")],
+                prose_changes=[
+                    ProseChange(file="playbooks/targeting.md", source="# rewritten\n")
+                ],
+            ),
+            apply_yaml=True,
+            approve_code=lambda _change: True,
+            approve_prose=lambda _change: True,
+        )
+
+    assert (harness / "harness.yaml").read_text() == yaml_before
+    assert prompt.read_text() == prompt_before
+    assert not (harness / "playbooks" / "targeting.md.bak").exists()
+    assert not (harness / "validators" / "new.py").exists()
+
+
+def test_apply_records_prose_in_the_hive_evolution(tmp_path: Path):
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    proposal = MutationProposal(
+        prose_changes=[ProseChange(file="playbooks/targeting.md", source="# rewritten\n")]
+    )
+
+    with Hive() as hive:
+        result = apply_proposal(
+            harness, proposal, hive=hive, approve_prose=lambda _change: True
+        )
+        latest = hive.evolutions(load_spec(harness).identity)[0]
+
+    assert result.changed is True
+    assert latest["changes"]["prose"] == ["playbooks/targeting.md"]
+    assert latest["changes"]["code"] == []
 
 
 def test_apply_rolls_back_when_validation_fails(tmp_path: Path, monkeypatch):

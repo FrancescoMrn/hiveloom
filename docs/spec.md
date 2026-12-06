@@ -20,7 +20,7 @@ hiveloom explain <path>       # field docs, e.g. `hiveloom explain context.compa
 |---|---|---|
 | `schema_version` | Harness document format | defaults to `0.2.0`; legacy `version` still loads and `hiveloom migrate HARNESS --json` rewrites it atomically |
 | `name` / `description` | Identity (Hive + packaging) | required |
-| `model` | The executor model | `provider` (builtin: `claude`), `id` (default `claude-haiku-4-5`), `max_tokens` (validated against registered `max_output_tokens` when known), `params` (bounded provider fields; see [models.md](models.md#provider-request-parameters)), `temperature` (optional; unset = omitted from API calls — current Anthropic models reject it as deprecated) |
+| `model` | The executor model | `provider` (builtin: `claude`), `id` (default `claude-haiku-4-5`), `max_tokens` (validated against registered `max_output_tokens` when known), `reasoning` (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`; `default` sends nothing; see [models.md](models.md#reasoning-control)), `params` (bounded provider fields; see [models.md](models.md#provider-request-parameters)), `temperature` (optional; unset = omitted from API calls — current Anthropic models reject it as deprecated) |
 | `system_prompt` | System prompt for the executor | required; the evolver may rewrite it |
 | `tools` | Tools available to the loop | list of `{builtin: name}` or `{code: path.py:fn, description: ...}` |
 | `mcp_servers` | MCP servers whose tools join the loop | `transport: stdio\|http`; discovered eagerly (incl. `run --dry-run`); **always frozen** |
@@ -31,13 +31,13 @@ hiveloom explain <path>       # field docs, e.g. `hiveloom explain context.compa
 | `context` | Context assembly & budgeting | `max_input_tokens`, `strategy` (`rolling`\|`full`\|`summary`), `compaction.{trigger_at_pct,method,max_tokens}`, `pinned`, `tool_results.{max_inline_bytes,preview_head_bytes,preview_tail_bytes}` |
 | `memory` | Durable lessons rendered into the system prompt | `enabled`, `max_entries`, `max_entry_chars`, `prompt_budget_chars`, `selection`, `max_selected` (**all frozen from evolution**), `entries` (evolvable) |
 | `guardrails` | Safety gates | list of builtins/code; **frozen from evolution** |
-| `loop` | Loop policy & stop conditions | `policy` (`react`\|`plan_then_act`\|`sequential_steps`), `steps` (string objectives or structured phases), `max_turns`, `on_tool_error`, `require_verification` |
+| `loop` | Loop policy & stop conditions | `policy` (`react`\|`plan_then_act`\|`sequential_steps`), `steps` (string objectives or structured phases), `max_turns` (act turns; compaction's summarization calls are reported separately as `compaction_calls`), `on_tool_error`, `require_verification` |
 | `verify` | Verification (the reward signal) | `validators` (builtins/code), `on_fail.{action,max_retries}` |
 | `confinement` | OS confinement for spawned processes | `mode` (`auto`\|`off`\|`require`), `network`, `writable`, `hide_home`, `env_passthrough`, `timeout_seconds`, `max_output_bytes`, `max_memory_mb`, `max_processes`; **frozen from evolution** |
 | `egress` | What may leave in a model request | `mode` (`redact`\|`block`\|`off`), `detect_credentials`, `patterns`; **frozen from evolution** |
 | `logging` | Journal policy | `trace_dir` (in-folder by default), `level` (`journal`/`summary`), `snapshot_files`, `redact.{keys,paths,patterns}` (**frozen**; legacy regex lists still load), optional `retention.{days,max_runs,max_bytes}` |
 | `delegation` | Whether this harness may hand a task to a peer harness | `enabled` (off by default), `directory` (`local`), `when` (`on_start`/`on_verify_fail`/`model_choice`), `min_peer_success_rate`, `min_peer_runs`, `max_depth`, `budget_share`, `exclude`; tunable by evolution |
-| `evolution` | What the evolver may change | `enabled`, `mutable`, `frozen`, `auto_propose` (draft trigger), `reflect` (post-run lesson drafting), `trace_excerpts` (bounded incident evidence), `objectives` (metric goals); all four nested policies are frozen |
+| `evolution` | What the evolver may change | `enabled`, `mutable`, `frozen`, `auto_propose` (draft trigger; optional `friction_trigger.{category,component,min_events,cooldown_hours}` drafts on matching friction even after a successful run), `reflect` (post-run lesson drafting), `trace_excerpts` (bounded incident evidence), `objectives` (metric goals); all four nested policies are frozen |
 
 ## Builtins
 
@@ -57,7 +57,11 @@ the `--host` shorthand): `hiveloom add tool --builtin http_get --host example.co
 --host '*.example.org' --json`. Omit `--host` to require an interactive decision
 for each new hostname during a plain CLI run.
 
-- **Tools:** `file_read`, `file_write` (sandboxed to the working dir), `shell`
+- **Tools:** `file_read`, `file_write` (sandboxed to the working dir),
+  `list_dir`, `glob`, `grep` (read-only discovery under the same sandbox:
+  runtime-private paths and dependency or build trees never appear, and every
+  result is bounded; glob patterns match path segments, with `**` spanning
+  directories and `*` staying within one), `shell`
   (allowlist-only, disabled without one), `http_get` (declared hosts or a
   run-time operator decision), `load_skill` (reads a declared skill in full —
   progressive disclosure without a filesystem reader),
@@ -211,7 +215,9 @@ REPORT HEAD
 Shown above: bytes 0-2048. Shown below: bytes 183296-184320.
 Read the omitted part with read_tool_result(handle="tr_…", offset=2048,
 limit=4096), or locate it first with search_tool_result(handle="tr_…",
-query="..."). Do not guess at the omitted content — read it.
+query="..."). To keep only matching lines, transform_result(handle="tr_…",
+op="grep", pattern="...") narrows it in place. Do not guess at the omitted
+content — read it.
 [/hiveloom spill]
 
 … last 1 KB …
@@ -555,6 +561,19 @@ back like any other mutation. The tool never touches `harness.yaml`.
 
 Two builtins start subprocesses: the `shell` tool (argv the *model* chose, from
 your allowlist) and the `command_succeeds` validator (a command *you* chose).
+The allowlist is part of the `shell` tool's description, so the model reads the
+exact argv it may use where it reads the tool; a refusal names the allowed forms
+of the command it tried, and says that pipes are never interpreted and arguments
+outside the rules are refused. The rules reach the model and the trace verbatim,
+so a secret has no place in one (`confinement.env_passthrough` carries it). A
+rule the tool would never run (an interpreter such as `python3` or `sh`, or
+`find` with `-exec` or `-delete`) fails `hiveloom validate` instead of being
+advertised and refused. A
+rule naming a program the machine cannot start is logged as a warning when the
+tool is built (at run start and in a dry run), not at the first call. The tool
+result is `exit=N` followed by the output; any stderr comes first under a
+`[stderr]` label and stdout follows under `[stdout]`, so the bounded preview of
+a long test run keeps the summary at its tail.
 Allowlisting which command may run is a different question from what it may do
 once it runs, and `confinement` answers the second:
 
@@ -567,7 +586,7 @@ confinement:
   env_passthrough: []     # extra environment variables to forward
   timeout_seconds: 30     # wall-clock ceiling for a `shell` call
   max_output_bytes: 1048576 # retained per stream (stdout and stderr)
-  max_memory_mb: 2048     # 0 = unlimited
+  max_memory_mb: 2048     # RLIMIT_DATA: writable memory, not address space; 0 = unlimited
   max_processes: 0        # RLIMIT_NPROC; per-user, so 0 unless hiveloom owns the uid
 ```
 
@@ -577,13 +596,22 @@ run — only `PATH`, `HOME`, locale, and anything in `env_passthrough` survive),
 closed stdin, its own session so a timeout kills the whole process tree rather
 than orphaning a backgrounded grandchild, POSIX resource limits, and output
 streamed through bounded head/tail collectors so a runaway writer cannot
-exhaust the runtime's memory or disk.
+exhaust the runtime's memory or disk. `max_memory_mb` is `RLIMIT_DATA`, the
+heap and private writable mappings: address space is not limited, so a runtime
+that reserves gigabytes it never touches (V8 for WebAssembly, a JVM, Go) starts
+under the default, while shared memory is not counted and macOS enforces neither
+limit. Memory a runtime commits up front still counts: a JVM's initial heap is
+a 64th of the host's RAM unless `-Xms` says otherwise, so on a large host it
+needs that flag or a higher limit. A `shell` result whose command failed with
+an allocation error on stderr names the setting (on Linux, where the limit is
+enforced), so the trace says why vitest or a JVM died.
 
 Where the platform has a sandbox — `bwrap` (bubblewrap) on Linux,
 `sandbox-exec` on macOS — it also gets **kernel-enforced isolation**: the
-filesystem readable but writable only inside the harness directory, a private
-`/tmp` (another process's scratch files are not part of the machine a command
-gets to see), no network at all unless `network: true`, and — unless
+filesystem readable but writable only inside the harness directory and private
+scratch. Linux mounts a private `/tmp`; macOS denies access to shared temporary
+trees except for this invocation's scratch and workspace. Another process's
+temporary files remain inaccessible. There is no network unless `network: true`, and — unless
 `hide_home: false` — no access to the user's home directory, where SSH keys,
 cloud credentials, shell history and the Hive itself live.
 
@@ -892,10 +920,15 @@ What travels on that wire:
   Claude Desktop) launches `hiveloom mcp serve` — it too passes a minimal
   environment, so the key has to be configured in the host's server entry or
   in the harness folder.
-- **The result, always as data.** `{status, output, reason, turns, cost_usd,
-  run_id, verdicts}`. A peer that could not even start (no API key, an
-  untrusted folder) answers `status: "error"` with the reason in `reason` —
-  never a protocol error the calling model cannot read.
+- **The result, always as data.** `{status, output, reason, failure_kind,
+  turns, cost_usd, run_id, verdicts}`. A peer that could not even start (no
+  API key, an untrusted folder) answers `status: "error"` with the reason in
+  `reason` — never a protocol error the calling model cannot read. A run that
+  ended as `error` also names its `failure_kind` (`provider_unreachable`,
+  `provider_error`, `context_overflow`, `policy` for a policy hook that failed
+  on its own, `tool_abort` or `unknown`), so a runner can tell infrastructure
+  from the agent's own outcome without parsing the reason. A delegated run
+  adopts the peer's kind with its status.
 - **Artifacts.** A peer run's `RunResult.artifacts` come back in the same
   `_hiveloom` envelope described above, so they land on the caller's
   `RunResult.artifacts`.

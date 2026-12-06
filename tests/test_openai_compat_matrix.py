@@ -10,6 +10,7 @@ tool-call arguments from lenient backends. No network, no API keys.
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from urllib import error as urlerror
 
 import pytest
@@ -20,7 +21,13 @@ from hiveloom.models.openai_compat import (
     _normalize,
     _to_openai_messages,
 )
-from hiveloom.models.provider import ContextOverflowError, ModelConfig, ModelResponse
+from hiveloom.models.provider import (
+    ContextOverflowError,
+    ModelConfig,
+    ModelResponse,
+    ProviderError,
+    ProviderUnreachable,
+)
 
 # --------------------------------------------------------------------------- #
 # Per-server response-shape fixtures
@@ -178,6 +185,7 @@ def test_openai_compat_tool_call_arguments_as_dict_are_tolerated():
     result = _normalize(vllm_dict_arguments)
     assert result.tool_calls[0].name == "get_weather"
     assert result.tool_calls[0].input == {"city": "Rome"}
+    assert result.tool_calls[0].arguments_error == ""
 
 
 def test_openai_compat_tool_call_arguments_malformed_string_falls_back_to_empty_dict():
@@ -201,6 +209,7 @@ def test_openai_compat_tool_call_arguments_malformed_string_falls_back_to_empty_
     }
     result = _normalize(response)
     assert result.tool_calls[0].input == {}
+    assert result.tool_calls[0].arguments_error == "invalid_json"
 
 
 @pytest.mark.parametrize("arguments", ["null", "42", '"hi"', "[1, 2]"])
@@ -228,6 +237,7 @@ def test_openai_compat_tool_call_arguments_valid_json_non_object_falls_back(argu
     }
     result = _normalize(response)
     assert result.tool_calls[0].input == {}
+    assert result.tool_calls[0].arguments_error == "not_object"
 
 
 def test_openai_compat_null_usage_counts_do_not_crash():
@@ -507,6 +517,9 @@ def test_a_response_cut_off_mid_body_is_retried_not_fatal():
         def __exit__(self, *exc):
             return False
 
+        def __iter__(self):  # http.client yields the body line by line
+            yield self.read()
+
         def read(self):
             calls["n"] += 1
             if calls["n"] == 1:
@@ -560,6 +573,9 @@ def test_an_error_inside_a_200_body_is_retried():
         def __exit__(self, *exc):
             return False
 
+        def __iter__(self):  # http.client yields the body line by line
+            yield self.read()
+
         def read(self):
             calls["n"] += 1
             if calls["n"] == 1:
@@ -607,6 +623,9 @@ def test_a_non_transient_error_body_is_not_retried_forever():
 
         def __exit__(self, *exc):
             return False
+
+        def __iter__(self):  # http.client yields the body line by line
+            yield self.read()
 
         def read(self):
             calls["n"] += 1
@@ -676,6 +695,9 @@ def test_embedded_context_overflow_is_recoverable(monkeypatch):
         def __exit__(self, *exc):
             pass
 
+        def __iter__(self):  # http.client yields the body line by line
+            yield self.read()
+
         def read(self):
             return json.dumps({"error": {"code": 400,
                                         "message": "maximum context length exceeded"}}).encode()
@@ -687,3 +709,248 @@ def test_embedded_context_overflow_is_recoverable(monkeypatch):
         OpenAICompatProvider("http://localhost:9").complete(
             system="s", messages=[], tools=[], config=ModelConfig(id="m"),
         )
+
+
+# --------------------------------------------------------------------------- #
+# Undecodable 200 bodies are provider failures, retried like a dropped socket
+# --------------------------------------------------------------------------- #
+_VALID_REPLY = b'{"choices": [{"finish_reason": "stop", "message": {"content": "42"}}]}'
+
+
+def _serve_bodies(monkeypatch, *bodies: bytes) -> dict[str, int]:
+    """Answer each request with the next body; the last one repeats. Returns the call counter."""
+    calls = {"n": 0}
+
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def __iter__(self):  # http.client yields the body line by line
+            yield self.read()
+
+        def read(self):
+            calls["n"] += 1
+            return bodies[min(calls["n"], len(bodies)) - 1]
+
+    monkeypatch.setattr(
+        "hiveloom.models.openai_compat.urlrequest.urlopen",
+        lambda request, timeout=0: _Response(),
+    )
+    return calls
+
+
+def _complete(provider: OpenAICompatProvider, **config) -> ModelResponse:
+    return provider.complete(
+        system="s",
+        messages=[{"role": "user", "content": "x"}],
+        tools=[],
+        config=ModelConfig(id="m", **config),
+    )
+
+
+@pytest.mark.parametrize(
+    "first_body",
+    [
+        pytest.param(b'{"choices": [{"finish_reason": "stop", "mess', id="truncated_json"),
+        pytest.param(b"\xff\xfe\x00not utf-8", id="non_utf8"),
+        pytest.param(b"", id="empty"),
+        pytest.param(b"\n", id="whitespace_only"),
+    ],
+)
+def test_undecodable_body_is_retried(monkeypatch, first_body):
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+    calls = _serve_bodies(monkeypatch, first_body, _VALID_REPLY)
+    assert _complete(provider).text == "42"
+    assert calls["n"] == 2
+
+
+def test_undecodable_body_every_time_names_the_failure_and_the_body(monkeypatch):
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+    calls = _serve_bodies(monkeypatch, b'{"choices": [{"finish_reason": "stop", "mess')
+    with pytest.raises(RuntimeError, match="undecodable body") as excinfo:
+        _complete(provider)
+    # The excerpt is what tells a truncated reply from anything else.
+    assert "finish_reason" in str(excinfo.value)
+    assert calls["n"] == 4  # the first attempt plus _MAX_RETRIES
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param(b"<!doctype html><title>Sign in</title>", "not JSON", id="html"),
+        pytest.param(b"Unauthorized", "not JSON", id="plain_text"),
+        pytest.param(b"\n  <!doctype html>", "not JSON", id="html_after_whitespace"),
+        pytest.param(b"1 error", "not JSON", id="value_then_junk"),
+        pytest.param(b'["not", "a", "completion"]', "JSON list instead of an object", id="list"),
+        pytest.param(b"null", "JSON NoneType instead of an object", id="null"),
+    ],
+)
+def test_an_endpoint_answering_something_else_fails_at_once(monkeypatch, body, reason):
+    # A login page or a plain "Unauthorized" behind a wrong base_url, or an
+    # endpoint answering a list, answers the same way again: no retry, and a
+    # readable reason instead of the AttributeError the normalizer raised.
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+    calls = _serve_bodies(monkeypatch, body)
+    with pytest.raises(RuntimeError, match=reason):
+        _complete(provider)
+    assert calls["n"] == 1
+
+
+def test_a_byte_order_mark_is_not_a_failure(monkeypatch):
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+    calls = _serve_bodies(monkeypatch, b"\xef\xbb\xbf" + _VALID_REPLY)
+    assert _complete(provider).text == "42"
+    assert calls["n"] == 1
+
+
+def test_only_a_decode_failure_is_an_undecodable_body(monkeypatch):
+    # The retry clause is narrower than ValueError: a ValueError from anywhere
+    # else in the request path surfaces as itself, unrelabelled and unretried.
+    sleeps = []
+    provider = OpenAICompatProvider("http://localhost:9", sleep=sleeps.append)
+    _serve_bodies(monkeypatch, _VALID_REPLY)
+    monkeypatch.setattr(
+        "hiveloom.models.openai_compat._decode_body",
+        lambda raw: (_ for _ in ()).throw(ValueError("not a transport failure")),
+    )
+    with pytest.raises(ValueError, match="not a transport failure"):
+        _complete(provider)
+    assert sleeps == []
+
+
+# --------------------------------------------------------------------------- #
+# vLLM reports finish_reason "tool_calls" for a call that parsed even when
+# generation stopped at max_tokens; a tool call at the cap is a truncated one.
+# --------------------------------------------------------------------------- #
+def _tool_call_reply(completion_tokens: int | None, finish: str = "tool_calls") -> dict:
+    data = {
+        "choices": [
+            {
+                "finish_reason": finish,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "file_write", "arguments": '{"path": "a"}'},
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+    if completion_tokens is not None:
+        data["usage"] = {"prompt_tokens": 30, "completion_tokens": completion_tokens}
+    return data
+
+
+def test_tool_calls_at_the_output_ceiling_normalize_to_max_tokens():
+    response = _normalize(_tool_call_reply(8), max_tokens=8)
+    assert response.stop_reason == "max_tokens"
+    # The call itself is kept: the loop refuses it per call, with the id.
+    assert [c.name for c in response.tool_calls] == ["file_write"]
+
+
+def test_tool_calls_below_the_output_ceiling_stay_tool_use():
+    assert _normalize(_tool_call_reply(7), max_tokens=8).stop_reason == "tool_use"
+
+
+def test_missing_usage_never_counts_as_the_ceiling():
+    # Without a reported count the estimate stands in for cost, not for truncation.
+    assert _normalize(_tool_call_reply(None), max_tokens=1).stop_reason == "tool_use"
+
+
+def test_a_tool_call_reply_at_the_ceiling_is_truncated_whatever_the_finish_reason():
+    assert _normalize(_tool_call_reply(8, finish="stop"), max_tokens=8).stop_reason == "max_tokens"
+
+
+def test_a_text_reply_at_the_ceiling_keeps_the_servers_verdict():
+    # A text reply the server cut off already arrives as "length"; "stop" with
+    # a count at the cap is a reply that happened to end there.
+    reply = {
+        "choices": [{"finish_reason": "stop", "message": {"content": "eight tokens"}}],
+        "usage": {"prompt_tokens": 30, "completion_tokens": 8},
+    }
+    assert _normalize(reply, max_tokens=8).stop_reason == "end_turn"
+
+
+def test_complete_applies_the_configured_ceiling(monkeypatch):
+    import json as _json
+
+    provider = OpenAICompatProvider("http://localhost:9")
+    _serve_bodies(monkeypatch, _json.dumps(_tool_call_reply(64)).encode())
+    assert _complete(provider, max_tokens=64).stop_reason == "max_tokens"
+
+
+def test_the_loop_refuses_a_tool_call_the_cap_cut_off(harness_dir, monkeypatch):
+    """End to end: the Quality Lab case, a file_write whose content never arrived."""
+    import json as _json
+
+    from hiveloom import construct, runner
+
+    construct.set_field(harness_dir, "loop.require_verification", "false")
+    construct.set_field(harness_dir, "model.max_tokens", "64")
+    construct.add_tool(harness_dir, builtin="file_write")
+    done = b'{"choices": [{"finish_reason": "stop", "message": {"content": "done"}}]}'
+    _serve_bodies(monkeypatch, _json.dumps(_tool_call_reply(64)).encode(), done)
+
+    result = runner.run_harness(
+        harness_dir, "go", provider=OpenAICompatProvider("http://localhost:9")
+    )
+
+    assert result.status == "success"
+    assert not (harness_dir / "a").exists()
+    events = [_json.loads(line) for line in Path(result.trace_path).read_text().splitlines()]
+    refused = [e for e in events if e["type"] == "tool_truncated"]
+    assert [e["payload"]["name"] for e in refused] == ["file_write"]
+
+
+def test_a_refused_connection_is_a_provider_unreachable(monkeypatch):
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+
+    def refuse(request, timeout=0):
+        raise urlerror.URLError("connection refused")
+
+    monkeypatch.setattr("hiveloom.models.openai_compat.urlrequest.urlopen", refuse)
+    with pytest.raises(ProviderUnreachable, match="provider unreachable"):
+        _complete(provider)
+
+
+def test_a_body_cut_off_every_time_is_a_provider_unreachable(monkeypatch):
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+    _serve_bodies(monkeypatch, b'{"choices": [{"finish_reason": "stop", "mess')
+    with pytest.raises(ProviderUnreachable, match="undecodable body"):
+        _complete(provider)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"error": {"message": "invalid model id", "code": 400}}', id="error_body"),
+        pytest.param(b"<!doctype html>", id="not_json"),
+        pytest.param(b'{"choices": []}', id="no_choices"),
+    ],
+)
+def test_an_answer_that_is_not_a_completion_is_a_provider_error(monkeypatch, body):
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+    _serve_bodies(monkeypatch, body)
+    with pytest.raises(ProviderError) as excinfo:
+        _complete(provider)
+    assert not isinstance(excinfo.value, ProviderUnreachable)
+
+
+def test_an_http_error_status_is_a_provider_error(monkeypatch):
+    provider = OpenAICompatProvider("http://localhost:9", sleep=lambda _s: None)
+
+    def deny(request, timeout=0):
+        raise urlerror.HTTPError(request.full_url, 401, "Unauthorized", {}, io.BytesIO(b"no key"))
+
+    monkeypatch.setattr("hiveloom.models.openai_compat.urlrequest.urlopen", deny)
+    with pytest.raises(ProviderError, match="HTTP 401") as excinfo:
+        _complete(provider)
+    assert not isinstance(excinfo.value, ProviderUnreachable)

@@ -275,6 +275,67 @@ def test_mechanisms_count_friction_per_component(tmp_path):
     assert mechanism.share_of_failures == 1.0
 
 
+def _refusal_population(tmp_path: Path, *, failing: int = 4, passing: int = 2) -> Hive:
+    """Failing runs hit a playbook gate the model refuses; successes never do."""
+    refusal = (
+        "playbook_switch",
+        {
+            "to": "gated",
+            "from": "overview",
+            "ok": False,
+            "refused_reason": "data is stale",
+        },
+    )
+    traces = tmp_path / "traces"
+    for i in range(failing):
+        write_run(
+            traces, f"f{i}", status="verify_failed", tools=["http_get"],
+            tool_errors=["http_get"], verifier_failed=True,
+            finished_at=f"2026-01-01T00:{i:02d}:00+00:00", extra=[refusal],
+        )
+    for i in range(passing):
+        write_run(traces, f"s{i}", tools=["http_get"],
+                  finished_at=f"2026-01-01T01:{i:02d}:00+00:00")
+    hive = Hive(tmp_path / "hive.db")
+    hive.ingest_dir(traces)
+    return hive
+
+
+def test_playbook_gate_refusal_maps_to_a_real_lever(tmp_path):
+    """A friction category is only useful if it names a playbook lever: deleting
+    the ``playbook_gate_refusal`` entry from ``_FRICTION_LEVERS`` drops
+    ``playbooks`` from this mechanism's lever list (a generic ``system_prompt``
+    fallback remains addressable), so the ``>= {playbooks}`` assertion -- not
+    addressability -- is what catches the regression."""
+    from hiveloom.evolve.signal import _levers_for
+
+    assert set(_levers_for("friction:playbook_gate_refusal")) >= {"playbooks"}
+    with _refusal_population(tmp_path) as hive:
+        reachable = locate_signal(
+            hive, "h", evolution=EvolutionConfig(mutable=["playbooks", "system_prompt"])
+        )
+    [mechanism] = [
+        m for m in reachable.mechanisms
+        if m.target == "friction:playbook_gate_refusal@gated"
+    ]
+    assert set(mechanism.levers) >= {"playbooks", "system_prompt"}
+    assert mechanism.addressable is True
+    assert mechanism.failed_runs == 4
+
+
+def test_playbook_gate_refusal_reports_its_levers_when_out_of_reach(tmp_path):
+    """The lever is named even when evolution may not pull it, but marked
+    unaddressable -- the mechanism is a lead, not a permission."""
+    with _refusal_population(tmp_path) as hive:
+        signal_map = locate_signal(hive, "h", evolution=EvolutionConfig(mutable=[]))
+    [mechanism] = [
+        m for m in signal_map.mechanisms
+        if m.target == "friction:playbook_gate_refusal@gated"
+    ]
+    assert set(mechanism.levers) >= {"playbooks", "system_prompt"}
+    assert mechanism.addressable is False
+
+
 def test_analyze_carries_the_signal_map_and_successful_examples(tmp_path):
     with _population(tmp_path, failing=5, passing=5) as hive:
         report = analyze(hive, "h", version="v1", evolution=EvolutionConfig())

@@ -1,4 +1,4 @@
-"""Builtin tools for v0: file_read, file_write, shell, http_get.
+"""Builtin tools: file_read, file_write, list_dir, glob, grep, shell, http_get.
 
 All builtins are sandboxed to the harness working directory (files) or an
 allowlist (shell). ``shell`` is disabled unless the spec provides an allowlist.
@@ -10,13 +10,21 @@ credentials through a tool call than an HTTP caller can through `input_file`.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import ipaddress
+import logging
+import os
+import re
 import shlex
+import shutil
 import socket
+import sys
 import threading
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib import error as urlerror
@@ -26,7 +34,13 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 
 from hiveloom import ext
-from hiveloom.catalog import BUILTIN_TOOLS, EXTRA_ARGS_SAFE_BINARIES, parse_shell_rule
+from hiveloom.catalog import (
+    BLOCKED_SHELL_ARGUMENTS,
+    BLOCKED_SHELL_BINARIES,
+    BUILTIN_TOOLS,
+    EXTRA_ARGS_SAFE_BINARIES,
+    parse_shell_rule,
+)
 from hiveloom.confine import (
     NONE,
     PORTABLE_VARIABLE_ARGV,
@@ -35,6 +49,7 @@ from hiveloom.confine import (
     run_confined,
 )
 from hiveloom.context.notes import DEFAULT_MAX_NOTES, NotesTool
+from hiveloom.context.spill import TRANSFORM_MAX_PATTERN_CHARS, SpillError, compile_pattern
 from hiveloom.package import is_sensitive_path
 from hiveloom.private import RunBoundary, env_files, is_private
 from hiveloom.spec.schema import (
@@ -46,7 +61,12 @@ from hiveloom.spec.schema import (
 )
 from hiveloom.tools.registry import Artifact, Tool, ToolError, ToolResult
 
+log = logging.getLogger(__name__)
+
 _MAX_HTTP_BYTES = 200_000
+#: Entry names ``file_read`` names when asked to read a directory: enough to
+#: pick the file that was meant, not a listing tool.
+_DIRECTORY_ENTRIES_SHOWN = 20
 
 #: Ceilings on one ``recall_runs`` call. Prior runs compete with the task for
 #: context, so the spec's `limit` is itself capped and each field is clipped.
@@ -71,13 +91,11 @@ def _path_write_lock(target: Path) -> threading.Lock:
     key = str(target)
     with _WRITE_LOCKS_GUARD:
         return _WRITE_LOCKS.setdefault(key, threading.Lock())
-_BLOCKED_SHELL_BINARIES = {
-    "bash", "dash", "env", "fish", "lua", "node", "perl", "php", "python", "python3",
-    "ruby", "sh", "zsh",
-}
-_BLOCKED_SHELL_ARGUMENTS = {"-exec", "-execdir", "-delete"}
 #: Defined in :mod:`hiveloom.catalog` so spec validation refuses a rule the
-#: runtime would refuse to build, rather than letting it fail at run time.
+#: runtime would refuse to build or to run, rather than letting it fail at run
+#: time; the run-time checks stay as the second line.
+_BLOCKED_SHELL_BINARIES = BLOCKED_SHELL_BINARIES
+_BLOCKED_SHELL_ARGUMENTS = BLOCKED_SHELL_ARGUMENTS
 _EXTRA_ARGS_SAFE_BINARIES = EXTRA_ARGS_SAFE_BINARIES
 
 
@@ -142,12 +160,13 @@ class FileReadTool(Tool):
         self.tags = list(entry.tags)
         self.input_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {"path": {"type": "string", "description": "Relative file path."}},
             "required": ["path"],
         }
 
-    def run(self, path: str = "", **_: Any) -> str:
-        target = safe_path(
+    def _resolve(self, path: str) -> Path:
+        return safe_path(
             self._base,
             path,
             trace_dir=self._trace_dir,
@@ -157,9 +176,54 @@ class FileReadTool(Tool):
                 else self._private_paths
             ),
         )
+
+    def run(self, path: str = "", **_: Any) -> str:
+        target = self._resolve(path)
         if not target.exists():
+            # ``safe_path`` resolved the link away; the unresolved path still
+            # knows it was one. "file not found" on a name the model just saw
+            # in a listing sends it looking for a typo that is not there.
+            if (self._base / path).is_symlink():
+                raise ToolError(f"broken symlink: {path} (its target does not exist)")
             raise ToolError(f"file not found: {path}")
+        if target.is_dir():
+            raise ToolError(
+                f"'{path}' is a directory, not a file. Entries: {self._entries(target)}"
+            )
         return target.read_text(encoding="utf-8")
+
+    def _entries(self, directory: Path) -> str:
+        """The directory's entries a read would be allowed, sorted and bounded.
+
+        Resolution stops once the shown names are collected, so a huge
+        directory costs its listing and not a stat per entry; the remainder
+        is counted unfiltered.
+        """
+        base = self._base.resolve()
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError as exc:
+            return f"unreadable ({exc.strerror or exc})"
+        names: list[str] = []
+        consumed = 0
+        for entry in entries:
+            if len(names) == _DIRECTORY_ENTRIES_SHOWN:
+                break
+            consumed += 1
+            try:
+                self._resolve(str(entry.relative_to(base)))
+            except ToolError:
+                continue  # protected harness state is not listed either
+            except (OSError, RuntimeError):
+                # A symlink loop or an unreadable entry still has a name; only
+                # Python 3.12 and older raise here, 3.13 resolves it quietly.
+                pass
+            names.append(f"{entry.name}/" if entry.is_dir() else entry.name)
+        if not names:
+            return "none"
+        extra = len(entries) - consumed
+        shown = ", ".join(names)
+        return f"{shown} (+{extra} more)" if extra > 0 else shown
 
 
 def _file_state(target: Path) -> dict[str, Any] | None:
@@ -197,6 +261,7 @@ class FileWriteTool(Tool):
         self.tags = list(entry.tags)
         self.input_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "path": {"type": "string", "description": "Relative file path."},
                 "content": {
@@ -255,6 +320,377 @@ class FileWriteTool(Tool):
         )
 
 
+# --------------------------------------------------------------------------- #
+# Read-only discovery: list_dir, glob, grep
+# --------------------------------------------------------------------------- #
+#: Directories the discovery tools prune everywhere: dependency and build trees
+#: dominate a repository's file count and never hold the executor's own work.
+SKIPPED_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        "target",
+        ".tox",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+    }
+)
+_DISCOVERY_MAX_ENTRIES = 500
+#: Entries one call may visit, output or not: a pattern that matches nothing
+#: must not turn into a walk of the whole repository.
+_DISCOVERY_MAX_VISITED = 20_000
+_LIST_DIR_MAX_DEPTH = 4
+_GREP_DEFAULT_MATCHES = 100
+_GREP_MAX_MATCHES = 500
+_GREP_MAX_FILE_BYTES = 1_048_576
+_GREP_MAX_LINE_CHARS = 300
+_SCAN_LIMIT_NOTE = f"... scan stopped after {_DISCOVERY_MAX_VISITED} entries; narrow path"
+
+
+def _arg_int(value: Any, name: str, default: int, *, low: int, high: int) -> int:
+    if value in (None, ""):
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ToolError(f"{name} must be a number (got {value!r})") from exc
+    return max(low, min(number, high))
+
+
+class _ScanLimit(Exception):
+    """A walk visited more entries than one call may scan."""
+
+
+def _glob_pattern(pattern: str) -> list[str]:
+    """A glob's segments, with the same length cap as a grep pattern.
+
+    The forms a model writes by habit mean what it intends: a leading ``./``,
+    a trailing ``/`` and ``.`` segments are dropped rather than matching
+    nothing. A leading ``/`` is refused, since every pattern is relative.
+    """
+    if not pattern or len(pattern) > TRANSFORM_MAX_PATTERN_CHARS:
+        raise ToolError(
+            f"glob needs a pattern of 1 to {TRANSFORM_MAX_PATTERN_CHARS} characters"
+        )
+    if pattern.startswith("/"):
+        raise ToolError("glob patterns are relative to the harness directory; drop the leading /")
+    segments = [segment for segment in pattern.split("/") if segment not in ("", ".")]
+    if not segments:
+        raise ToolError(f"glob pattern {pattern!r} names no file")
+    return segments
+
+
+def _glob_match(pattern: str | list[str], path: str) -> bool:
+    """Match a relative path segment by segment.
+
+    ``**`` spans zero or more directories; every other segment matches exactly
+    one path segment under ``fnmatch`` rules, so ``*`` and ``?`` never cross a
+    ``/`` (the gitignore and pathlib convention). The greedy walk keeps one
+    backtrack point, the last ``**``, which makes the cost the product of the
+    two lengths: a regex over the whole path backtracked exponentially on
+    patterns such as ``**/*`` repeated.
+    """
+    wanted = pattern.split("/") if isinstance(pattern, str) else pattern
+    parts = path.split("/")
+    p = s = 0
+    star = star_s = -1
+    while s < len(parts):
+        if p < len(wanted) and wanted[p] == "**":
+            star, star_s = p, s
+            p += 1
+        elif p < len(wanted) and fnmatch.fnmatchcase(parts[s], wanted[p]):
+            p += 1
+            s += 1
+        elif star >= 0:
+            star_s += 1
+            p, s = star + 1, star_s
+        else:
+            return False
+    while p < len(wanted) and wanted[p] == "**":
+        p += 1
+    return p == len(wanted)
+
+
+class _DiscoveryTool(Tool):
+    """Shared confinement for the read-only discovery tools.
+
+    Every path a tool resolves or lists goes through :func:`safe_path`, so a
+    listing, a glob or a match can never name what ``file_read`` could not
+    open: runtime-private state, credential files, the trace directory, or a
+    symlink that escapes the harness. :data:`SKIPPED_DIRS` prunes dependency
+    and build trees on top of that, and every result is bounded.
+    """
+
+    def __init__(
+        self,
+        base: Path,
+        *,
+        trace_dir: Path | None = None,
+        private_paths: list[Path] | None = None,
+        run_boundary: RunBoundary | None = None,
+    ):
+        self._base = base
+        self._root = base.resolve()
+        self._trace_dir = trace_dir
+        self._private_paths = private_paths
+        self._run_boundary = run_boundary
+        entry = BUILTIN_TOOLS[self.name]
+        self.description = entry.description
+        self.tags = list(entry.tags)
+
+    def _private(self) -> list[Path] | None:
+        if self._run_boundary is not None:
+            return self._run_boundary.private_paths()
+        return self._private_paths
+
+    def _resolve(self, path: str, private: list[Path] | None) -> Path:
+        target = safe_path(
+            self._base, path or ".", trace_dir=self._trace_dir, private_paths=private
+        )
+        if not target.exists():
+            raise ToolError(f"file not found: {path}")
+        return target
+
+    def _rel(self, candidate: Path) -> str:
+        return candidate.relative_to(self._root).as_posix()
+
+    def _visible(self, candidate: Path, private: list[Path] | None, *, is_dir: bool) -> bool:
+        if is_dir and candidate.name in SKIPPED_DIRS:
+            return False
+        try:
+            safe_path(
+                self._base, self._rel(candidate), trace_dir=self._trace_dir, private_paths=private
+            )
+        except (ToolError, ValueError):
+            return False
+        return True
+
+    def _walk(self, start: Path, private: list[Path] | None, *, max_depth: int | None):
+        """Yield ``(path, is_dir)`` breadth-first, names sorted, hidden paths pruned.
+
+        Breadth-first so that a bounded listing keeps the shallow overview
+        rather than the first subtree's leaves. A symlinked directory is
+        reported but never descended, so a link cycle cannot loop. Raises
+        :class:`_ScanLimit` past :data:`_DISCOVERY_MAX_VISITED` entries.
+        """
+        visited = 0
+        queue = deque([(start, 0)])
+        while queue:
+            directory, depth = queue.popleft()
+            entries: list[os.DirEntry[str]] = []
+            exhausted = False
+            try:
+                with os.scandir(directory) as it:
+                    for entry in it:
+                        # Counted while reading, so one huge directory is not
+                        # loaded whole before the cap can stop the walk; what
+                        # was read is still reported, then the note.
+                        if visited == _DISCOVERY_MAX_VISITED:
+                            exhausted = True
+                            break
+                        visited += 1
+                        entries.append(entry)
+            except OSError:
+                continue
+            for entry in sorted(entries, key=lambda e: e.name):
+                candidate = Path(entry.path)
+                is_dir = entry.is_dir()
+                if not self._visible(candidate, private, is_dir=is_dir):
+                    continue
+                yield candidate, is_dir
+                if is_dir and not entry.is_symlink() and (
+                    max_depth is None or depth + 1 < max_depth
+                ):
+                    queue.append((candidate, depth + 1))
+            if exhausted:
+                raise _ScanLimit
+
+    def _files(self, start: Path, private: list[Path] | None):
+        """Regular files only: a named pipe or a socket would block the read."""
+        if start.is_file():
+            yield start
+            return
+        for candidate, is_dir in self._walk(start, private, max_depth=None):
+            if not is_dir and candidate.is_file():
+                yield candidate
+
+
+class ListDirTool(_DiscoveryTool):
+    """List a directory inside the working directory, bounded and confined."""
+
+    name = "list_dir"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Relative directory path (default '.')."},
+            "depth": {
+                "type": "integer",
+                "description": f"Levels to descend, 1 to {_LIST_DIR_MAX_DEPTH} (default 1).",
+            },
+        },
+        "required": [],
+    }
+
+    def run(self, path: str = ".", depth: Any = None, **_: Any) -> str:
+        levels = _arg_int(depth, "depth", 1, low=1, high=_LIST_DIR_MAX_DEPTH)
+        private = self._private()
+        target = self._resolve(path, private)
+        if not target.is_dir():
+            raise ToolError(f"'{path}' is not a directory")
+        lines: list[str] = []
+        try:
+            for candidate, is_dir in self._walk(target, private, max_depth=levels):
+                if len(lines) == _DISCOVERY_MAX_ENTRIES:
+                    lines.append(
+                        f"... stopped at {_DISCOVERY_MAX_ENTRIES} entries; narrow path or depth"
+                    )
+                    break
+                lines.append(self._rel(candidate) + ("/" if is_dir else ""))
+        except _ScanLimit:
+            lines.append(_SCAN_LIMIT_NOTE)
+        return "\n".join(lines) if lines else "no entries"
+
+
+class GlobTool(_DiscoveryTool):
+    """Find files by a wildcard pattern over relative paths, bounded and confined."""
+
+    name = "glob"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "Wildcard pattern matched against each file's path relative "
+                "to `path`, segment by segment: `**` spans directories, `*` and `?` stay "
+                "within one (`**/*.py` finds every Python file below `path`, `*.py` only "
+                "those directly in it). A leading `./` or a trailing `/` is accepted.",
+            },
+            "path": {
+                "type": "string",
+                "description": "Relative directory to search (default '.').",
+            },
+        },
+        "required": ["pattern"],
+    }
+
+    def run(self, pattern: str = "", path: str = ".", **_: Any) -> str:
+        wanted = _glob_pattern(pattern)
+        private = self._private()
+        target = self._resolve(path, private)
+        root = target if target.is_dir() else target.parent
+        lines: list[str] = []
+        try:
+            for candidate in self._files(target, private):
+                if not _glob_match(wanted, candidate.relative_to(root).as_posix()):
+                    continue
+                if len(lines) == _DISCOVERY_MAX_ENTRIES:
+                    lines.append(
+                        f"... stopped at {_DISCOVERY_MAX_ENTRIES} matches; narrow pattern or path"
+                    )
+                    break
+                lines.append(self._rel(candidate))
+        except _ScanLimit:
+            lines.append(_SCAN_LIMIT_NOTE)
+        return "\n".join(lines) if lines else "no matches"
+
+
+class GrepTool(_DiscoveryTool):
+    """Search text files for a regular expression, bounded and confined."""
+
+    name = "grep"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "Regular expression (Python syntax)."},
+            "path": {
+                "type": "string",
+                "description": "Relative file or directory to search (default '.').",
+            },
+            "glob": {
+                "type": "string",
+                "description": "Only search files whose path relative to `path` matches this "
+                "wildcard (same rules as the glob tool: `**/*.ts` for every TypeScript "
+                "file, `*.ts` for those directly in `path`).",
+            },
+            "max_matches": {
+                "type": "integer",
+                "description": f"Stop after this many matches (default {_GREP_DEFAULT_MATCHES}, "
+                f"at most {_GREP_MAX_MATCHES}).",
+            },
+            "ignore_case": {"type": "boolean", "description": "Case-insensitive match."},
+        },
+        "required": ["pattern"],
+    }
+
+    def run(
+        self,
+        pattern: str = "",
+        path: str = ".",
+        glob: str = "",
+        max_matches: Any = None,
+        ignore_case: bool = False,
+        **_: Any,
+    ) -> str:
+        # The same guard transform_result's grep op applies: a length cap and
+        # a refusal of the nested-quantifier shape that backtracks catastrophically.
+        try:
+            regex = compile_pattern(pattern, re.IGNORECASE if ignore_case else 0)
+        except SpillError as exc:
+            raise ToolError(str(exc)) from exc
+        limit = _arg_int(
+            max_matches, "max_matches", _GREP_DEFAULT_MATCHES, low=1, high=_GREP_MAX_MATCHES
+        )
+        wanted = _glob_pattern(glob) if glob else None
+        private = self._private()
+        target = self._resolve(path, private)
+        root = target if target.is_dir() else target.parent
+        lines: list[str] = []
+        try:
+            for candidate in self._files(target, private):
+                if wanted and not _glob_match(wanted, candidate.relative_to(root).as_posix()):
+                    continue
+                text = _text_file(candidate)
+                if text is None:
+                    continue
+                rel = self._rel(candidate)
+                # Split on newlines only, so a reported line number is the one
+                # file_read and an editor would count.
+                for number, line in enumerate(text.split("\n"), start=1):
+                    if regex.search(line) is None:
+                        continue
+                    if len(lines) == limit:
+                        lines.append(
+                            f"... stopped at {limit} matches (max_matches); narrow the "
+                            "pattern, path or glob"
+                        )
+                        return "\n".join(lines)
+                    lines.append(f"{rel}:{number}: {_clip(line.rstrip(), _GREP_MAX_LINE_CHARS)}")
+        except _ScanLimit:
+            lines.append(_SCAN_LIMIT_NOTE)
+        return "\n".join(lines) if lines else "no matches"
+
+
+def _text_file(candidate: Path) -> str | None:
+    """The file's text, or None when it is too large, binary or unreadable."""
+    try:
+        if candidate.stat().st_size > _GREP_MAX_FILE_BYTES:
+            return None
+        with candidate.open("rb") as handle:
+            # Bounded read rather than trusting the size just measured.
+            data = handle.read(_GREP_MAX_FILE_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > _GREP_MAX_FILE_BYTES or b"\x00" in data[:8192]:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
 class LoadSkillTool(Tool):
     """Read one of the harness's declared skills in full.
 
@@ -275,6 +711,7 @@ class LoadSkillTool(Tool):
         self.tags = list(entry.tags)
         self.input_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "name": {
                     "type": "string",
@@ -321,6 +758,15 @@ class ShellTool(Tool):
     ):
         self._base = base
         self._allowed = [_parse_shell_rule(rule) for rule in allowed]
+        # A rule naming a program this machine cannot start fails only when the
+        # model calls it, as "command could not be started". Say so when the
+        # harness loads instead, where the operator can still fix the image.
+        missing = _missing_binaries(base, self._allowed)
+        if missing:
+            log.warning(
+                "shell allowlist names commands this machine cannot start: %s",
+                ", ".join(missing),
+            )
         self._confinement = confinement or ConfinementConfig()
         self._trace_dir = trace_dir
         # The runtime's own state is not part of the machine a spawned command
@@ -334,10 +780,14 @@ class ShellTool(Tool):
             self._masked.append(trace_root)
         entry = BUILTIN_TOOLS["shell"]
         self.name = "shell"
-        self.description = entry.description
+        # The allowlist is part of the tool's contract, so the model reads it
+        # where it reads the tool: a refusal then corrects a guess rather than
+        # teaching the model that the command does not exist.
+        self.description = entry.description + _describe_allowlist(self._allowed)
         self.tags = list(entry.tags)
         self.input_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {"command": {"type": "string", "description": "Command to run."}},
             "required": ["command"],
         }
@@ -370,7 +820,7 @@ class ShellTool(Tool):
             None,
         )
         if matched is None:
-            raise ToolError(f"command '{parts[0]}' is not in the allowlist")
+            raise ToolError(_allowlist_refusal(command, parts, self._allowed))
         if (
             matched[1]
             and parts[0] not in PORTABLE_VARIABLE_ARGV
@@ -413,8 +863,27 @@ class ShellTool(Tool):
                 f"{result.discarded_bytes} bytes of output were dropped; the head "
                 "and tail shown fit the configured budget"
             )
+        if (
+            result.returncode != 0
+            and _MEMORY_LIMIT_APPLIES
+            and self._confinement.max_memory_mb
+            and _ALLOCATION_FAILURE.search(result.stderr)
+        ):
+            # Name the knob: the model cannot raise it, but the trace then says
+            # why vitest or a JVM died, and the operator knows what to change.
+            notes.append(
+                "stderr reports an allocation failure; confinement.max_memory_mb "
+                f"is {self._confinement.max_memory_mb} MiB (0 = unlimited)"
+            )
         suffix = f"\n[{'; '.join(notes)}]" if notes else ""
-        return f"exit={result.returncode}\n{result.output}{suffix}"
+        body = result.stdout
+        if result.stderr.strip():
+            # stderr first, labelled: a test runner's summary is the last thing
+            # on stdout, and a bounded preview keeps the tail of the whole
+            # result. With stderr appended after it, that tail showed log noise.
+            stderr = result.stderr.rstrip("\n")
+            body = f"[stderr]\n{stderr}\n" + (f"[stdout]\n{result.stdout}" if result.stdout else "")
+        return f"exit={result.returncode}\n{body}{suffix}"
 
 
 def _refuse_runtime_state_impl(
@@ -496,6 +965,92 @@ def _matches_shell_rule(parts: list[str], argv: list[str], allow_extra: bool) ->
     return parts[: len(argv)] == argv and (allow_extra or len(parts) == len(argv))
 
 
+#: Rules spelled out in the tool description and in a refusal. A longer list
+#: is counted, not dumped: the point is to correct the model's next call.
+_RULES_SHOWN = 12
+#: Most characters of the model's command echoed back in a refusal.
+_REFUSED_COMMAND_SHOWN = 200
+_SHELL_OPERATORS = ("|", ">", "<", ";", "&&")
+#: What an allocator says on stderr when it hits the memory limit: V8, glibc,
+#: the JVM, Python, Rust and the kernel's ENOMEM. Best effort: a process the
+#: limit kills with a signal says nothing, and only stderr is read, so a test
+#: suite that prints the phrase on stdout earns no note.
+_ALLOCATION_FAILURE = re.compile(
+    r"cannot allocate|could not allocate|unable to grow|out of memory|ENOMEM|"
+    r"allocation failed|bad_alloc|OutOfMemoryError|MemoryError|memory allocation of",
+    re.IGNORECASE,
+)
+#: Linux enforces ``RLIMIT_DATA``; macOS refuses the ``setrlimit`` call
+#: outright (EINVAL). Elsewhere the setting cannot be what killed a command,
+#: and the note would point the operator at a knob that does nothing.
+_MEMORY_LIMIT_APPLIES = sys.platform.startswith("linux")
+
+
+def _render_shell_rule(argv: list[str], allow_extra: bool) -> str:
+    joined = shlex.join(argv)
+    return f"`{joined} ...` (extra arguments allowed)" if allow_extra else f"`{joined}`"
+
+
+def _render_shell_rules(rules: list[tuple[list[str], bool]]) -> str:
+    shown = ", ".join(_render_shell_rule(argv, extra) for argv, extra in rules[:_RULES_SHOWN])
+    more = len(rules) - _RULES_SHOWN
+    return f"{shown}, and {more} more" if more > 0 else shown
+
+
+def _describe_allowlist(rules: list[tuple[list[str], bool]]) -> str:
+    if not rules:
+        return " Disabled: no command allowlist is configured, so every command is refused."
+    return (
+        " Allowed commands, matched as the exact argv unless noted: "
+        f"{_render_shell_rules(rules)}. Pipes and redirections are never interpreted; "
+        "flags or arguments outside these rules are refused."
+    )
+
+
+def _bounded(text: str) -> str:
+    """The model's own command, echoed back no longer than the cap."""
+    return text if len(text) <= _REFUSED_COMMAND_SHOWN else text[:_REFUSED_COMMAND_SHOWN] + "..."
+
+
+def _allowlist_refusal(command: str, parts: list[str], rules: list[tuple[list[str], bool]]) -> str:
+    same = [(argv, extra) for argv, extra in rules if argv[0] == parts[0]]
+    if same:
+        head = (
+            f"command '{_bounded(command.strip())}' is not in the allowlist; the allowed "
+            f"forms of '{parts[0]}': {_render_shell_rules(same)}."
+        )
+    else:
+        head = (
+            f"command '{_bounded(parts[0])}' is not in the allowlist; allowed: "
+            f"{_render_shell_rules(rules)}."
+        )
+    tail = (
+        " Rules match the exact argv unless marked as allowing extra arguments; pipes "
+        "and shell operators are never interpreted."
+    )
+    # Inside a key=value argument (``--format=a;b``) the character is data.
+    if any(op in token for token in parts if "=" not in token for op in _SHELL_OPERATORS):
+        tail += " A pipe or another shell operator is not a command: run the first command alone."
+    return head + tail
+
+
+def _missing_binaries(base: Path, rules: list[tuple[list[str], bool]]) -> list[str]:
+    """Programs the allowlist names that this machine cannot start, in rule order.
+
+    A path (``./check``, ``/usr/bin/git``) is checked relative to the harness
+    directory; a bare name against this process's PATH, which is what the
+    scrubbed child environment inherits. Both must also be executable.
+    """
+    missing: list[str] = []
+    for argv, _ in rules:
+        name = argv[0]
+        if name in missing:
+            continue
+        if shutil.which(str(base / name) if "/" in name else name) is None:
+            missing.append(name)
+    return missing
+
+
 class HttpGetTool(Tool):
     """Perform an HTTP GET and return the (truncated) response body."""
 
@@ -513,6 +1068,7 @@ class HttpGetTool(Tool):
         self.tags = list(entry.tags)
         self.input_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {"url": {"type": "string", "description": "URL to fetch."}},
             "required": ["url"],
         }
@@ -529,7 +1085,14 @@ class HttpGetTool(Tool):
             opener = urlrequest.build_opener(_SafeRedirectHandler(self.allowed_hosts))
             with opener.open(request, timeout=30) as resp:  # noqa: S310 - validated URL and redirects
                 body = resp.read(_MAX_HTTP_BYTES)
-        except (urlerror.URLError, ValueError) as exc:
+        except urlerror.HTTPError as exc:
+            transient = exc.code == 429 or exc.code >= 500
+            raise ToolError(f"http_get failed: {exc}", retryable=transient) from exc
+        except (urlerror.URLError, TimeoutError, ConnectionError, HTTPException) as exc:
+            # HTTPException covers IncompleteRead and RemoteDisconnected: a body
+            # cut off mid-read, which is as transient as a refused connection.
+            raise ToolError(f"http_get failed: {exc}", retryable=True) from exc
+        except ValueError as exc:
             raise ToolError(f"http_get failed: {exc}") from exc
         return body.decode("utf-8", errors="replace")
 
@@ -659,6 +1222,7 @@ class RecallRunsTool(Tool):
         self.wants_run_context = True
         self.input_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "status": {
                     "type": "string",
@@ -823,6 +1387,7 @@ class ProposeMemoryTool(Tool):
         self._reserved = 0
         self.input_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "kind": {
                     "type": "string",
@@ -1133,6 +1698,17 @@ def _register_factories() -> None:
             run_boundary=ctx.run_boundary,
         ),
     )
+    for name, discovery in (("list_dir", ListDirTool), ("glob", GlobTool), ("grep", GrepTool)):
+        ext.register_builtin_factory(
+            "tools",
+            name,
+            lambda _p, ctx, cls=discovery: cls(
+                ctx.base,
+                trace_dir=ctx.trace_dir,
+                private_paths=list(ctx.private_paths or []),
+                run_boundary=ctx.run_boundary,
+            ),
+        )
     ext.register_builtin_factory(
         "tools", "load_skill", lambda _p, ctx: LoadSkillTool(ctx.base, ctx.skills)
     )

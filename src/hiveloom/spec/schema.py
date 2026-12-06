@@ -29,6 +29,7 @@ from pydantic import (
 )
 
 from hiveloom import catalog
+from hiveloom.models.reasoning import ReasoningLevel
 
 
 # --------------------------------------------------------------------------- #
@@ -412,6 +413,20 @@ class ModelConfig(BaseModel):
         default=None, ge=0.0, le=1.0,
         description="Sampling temperature. None omits it — required for models that deprecate it.",
     )
+    reasoning: ReasoningLevel = Field(
+        default="default",
+        description=(
+            "How much the model may reason before answering: none | minimal | "
+            "low | medium | high. 'default' sends nothing and leaves the model's "
+            "own behavior (fully backward compatible). Hiveloom maps the level to "
+            "the field each host reads (see the provider's reasoning_style); a host "
+            "with no reasoning control rejects a non-default level instead of "
+            "ignoring it. An explicit `params` key wins over the mapping. Reasoning "
+            "tokens count against max_tokens: a reasoning model left on 'default' "
+            "with a small max_tokens can spend the whole budget thinking and return "
+            "nothing, so raise max_tokens or lower this."
+        ),
+    )
     params: dict[str, Any] = Field(
         default_factory=dict,
         description=(
@@ -442,6 +457,20 @@ class ModelConfig(BaseModel):
         from hiveloom.models.provider import validate_model_params
 
         return validate_model_params(value)
+
+    @model_validator(mode="after")
+    def _check_reasoning_is_supported(self) -> ModelConfig:
+        """Reject a level the provider or model has no way to apply."""
+        from hiveloom import ext
+        from hiveloom.models.reasoning import check_reasoning
+
+        provider = ext.provider_info(self.provider)
+        if self.reasoning != "default" and provider is not None:
+            try:
+                check_reasoning(provider.reasoning_style, self.reasoning, self.id)
+            except ValueError as exc:
+                raise ValueError(f"model.reasoning: {exc}") from exc
+        return self
 
     @field_validator("provider")
     @classmethod
@@ -975,7 +1004,13 @@ class LoopConfig(BaseModel):
         default=20, gt=0, le=1_000, description="Max loop turns before stopping."
     )
     on_tool_error: Literal["retry_once", "surface_to_model", "abort"] = Field(
-        default="retry_once", description="What to do when a tool call errors."
+        default="retry_once",
+        description=(
+            "What to do when a tool call errors. 'retry_once' repeats a transient "
+            "failure (a dropped connection, a transport timeout) once; a "
+            "deterministic refusal such as an allowlist miss, a missing file or a "
+            "bad argument is surfaced to the model at once."
+        ),
     )
     tool_execution: Literal["sequential", "parallel"] = Field(
         default="sequential",
@@ -1290,7 +1325,16 @@ class ConfinementConfig(BaseModel):
         ),
     )
     max_memory_mb: int = Field(
-        default=2048, ge=0, description="Address-space limit per spawned process (0 = unlimited)."
+        default=2048,
+        ge=0,
+        description=(
+            "Writable-memory limit per spawned process in MiB (0 = unlimited): "
+            "RLIMIT_DATA bounds the heap and private writable mappings, not "
+            "address space, so runtimes that reserve large virtual ranges (V8 for "
+            "WebAssembly, the JVM, Go) run under the default. Shared memory is not "
+            "counted and macOS enforces neither limit; only a cgroup or a container "
+            "limit is a hard cap."
+        ),
     )
     max_processes: int = Field(
         default=0,
@@ -1508,8 +1552,38 @@ def _default_frozen() -> list[str]:
 MIN_COOLDOWN_HOURS = 1 / 60
 
 
+class FrictionTriggerConfig(BaseModel):
+    """Draft when indexed friction crosses a threshold, even after a successful run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: str | None = Field(
+        default=None,
+        description="Friction category to count (e.g. `tool_error`, `retry`); unset counts any.",
+    )
+    component: str | None = Field(
+        default=None,
+        description="Friction component to count (e.g. a tool name); unset counts any.",
+    )
+    min_events: int = Field(
+        default=5, ge=1,
+        description=(
+            "Matching friction events of the current harness version (since the last "
+            "auto-proposal) required before drafting."
+        ),
+    )
+    cooldown_hours: float | None = Field(
+        default=None, ge=MIN_COOLDOWN_HOURS,
+        description=(
+            "Minimum gap for friction-triggered drafts; unset inherits the top-level "
+            "`cooldown_hours`, which is also a floor: this can only lengthen the gap."
+        ),
+    )
+
+
 class AutoProposeConfig(BaseModel):
-    """Opt-in: draft (never apply) an evolution proposal after a failing run."""
+    """Opt-in: draft (never apply) an evolution proposal after a failing run,
+    or after any run once ``friction_trigger`` matches enough friction."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1536,6 +1610,14 @@ class AutoProposeConfig(BaseModel):
     model: str | None = Field(
         default=None,
         description="Strong-model override for auto-drafted proposals; else the CLI/env default.",
+    )
+    friction_trigger: FrictionTriggerConfig | None = Field(
+        default=None,
+        description=(
+            "Optional second gate: draft when a friction pattern crosses a threshold, "
+            "even on a successful or recovered run. Shares the auto-proposal cooldown. "
+            "Disabled when absent."
+        ),
     )
 
 

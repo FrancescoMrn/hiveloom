@@ -28,6 +28,13 @@ This is the compact all-in-one skill. Focused per-stage skills (build / run /
 evolve / extend / ship) live in [`skills/`](skills/README.md), and
 [`AGENTS.md`](AGENTS.md) is the agent entry point for the whole repo.
 
+A problem need not arrive with a finished workflow. Build an initial harness
+from the goal and sample requests, then make acceptance criteria explicit with
+an eval or a concepts-mode research contract. The director explores candidates
+using each round's evidence; the engine measures, confirms, and queues a
+proposal. Concepts contracts require approval before experiments. Improvement
+is measured, and a program may reject every change or stop at a ceiling.
+
 ## When to use it
 
 - **Repetitive + verifiable task** → generate a harness instead of doing the
@@ -100,7 +107,8 @@ commands under the hood).
 hiveloom run ./h --input notes.txt --json
 ```
 Interpret the **exit code**: `0` success, `1` verify failed, `2` guardrail halt,
-`3` spec/validation error, `4` runtime error. Traces land in
+`3` spec/validation error, `4` runtime error (`130`: an `eval run`/`eval resume`
+stopped by a signal; run `eval resume`). Traces land in
 `./h/.hiveloom/traces/<run_id>.jsonl`; inspect with `hiveloom trace <run_id>` and
 aggregate with `hiveloom stats ./h` (success rate / cost / turns **per version
 hash**). Use `hiveloom stats ./h --include-friction --json` or `hiveloom

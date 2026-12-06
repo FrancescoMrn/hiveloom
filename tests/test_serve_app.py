@@ -171,11 +171,15 @@ def test_run_sync_success_matches_run_result_payload(tmp_path: Path):
         "status",
         "output",
         "turns",
+        "compaction_calls",
         "cost_usd",
+        "cost_source",
         "duration_seconds",
         "run_id",
         "trace_path",
         "reason",
+        "warnings",
+        "failure_kind",
         "artifacts",
         "runtime_config",
         "provider_calls",
@@ -204,11 +208,15 @@ def test_run_sync_verify_failed_is_still_200(tmp_path: Path):
         "status",
         "output",
         "turns",
+        "compaction_calls",
         "cost_usd",
+        "cost_source",
         "duration_seconds",
         "run_id",
         "trace_path",
         "reason",
+        "warnings",
+        "failure_kind",
         "artifacts",
         "runtime_config",
         "provider_calls",
@@ -957,6 +965,53 @@ def test_proposals_propose_list_show_apply_flow(tmp_path: Path):
         assert applied["changed"] is True
 
     assert load_spec(harness).loop.max_turns == 25
+
+
+def test_proposals_apply_prompt_prose_separately_from_code(tmp_path: Path):
+    harness = _harness(tmp_path)
+    construct.add_playbook(harness, name="targeting", description="Find candidates.")
+    construct.add_validator(harness, code="validators/check.py:validate")
+    check_before = (harness / "validators" / "check.py").read_text()
+    _seed_failure(tmp_path, harness)
+    payload = json.dumps(
+        {
+            "rationale": "tighten targeting",
+            "target": {"signal": "success_rate", "expect": "increase"},
+            "code_changes": [{"file": "validators/check.py", "source": "# replaced\n"}],
+            "prose_changes": [
+                {
+                    "file": "playbooks/targeting.md",
+                    "source": "# Targeting\n\nUse verified candidates only.\n",
+                }
+            ],
+        }
+    )
+    app = create_app(harness, strong_model=FakeStrongModel([payload]))
+    evolve_token = _authorize(harness, ["evolve"])[1]
+
+    with TestClient(app) as client:
+        proposed = client.post(
+            "/evolve/propose", json={}, headers=_bearer(evolve_token)
+        ).json()
+        assert proposed.get("ok") is True, proposed
+        result = client.post(
+            f"/proposals/{proposed['id']}/apply",
+            json={
+                "apply_yaml": False,
+                # Naming the prompt in approve_code approves nothing.
+                "approve_code": ["playbooks/targeting.md"],
+                "approve_prose": ["playbooks/targeting.md"],
+            },
+            headers=_bearer(evolve_token),
+        )
+
+    assert result.status_code == 200
+    body = result.json()
+    assert body["applied_prose"] == ["playbooks/targeting.md"]
+    assert body["applied_code"] == []
+    assert body["pending_code"] == ["validators/check.py"]
+    assert "verified candidates" in (harness / "playbooks" / "targeting.md").read_text()
+    assert (harness / "validators" / "check.py").read_text() == check_before
 
 
 def test_proposals_reject(tmp_path: Path):

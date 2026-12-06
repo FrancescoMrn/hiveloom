@@ -23,7 +23,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from hiveloom import confine, delegation
+from hiveloom import confine, delegation, ext
 from hiveloom.context import spill
 from hiveloom.context.manager import ContextManager
 from hiveloom.context.notes import (
@@ -36,6 +36,7 @@ from hiveloom.egress import EgressFilter
 from hiveloom.egress import policy_name as egress_policy_name
 from hiveloom.events import EventBus
 from hiveloom.execution import (
+    ModelCallIdentity,
     RunExecutionEnvelope,
     StepExecutionRecord,
     VerificationSummary,
@@ -51,12 +52,14 @@ from hiveloom.models.provider import (
     ModelConfig,
     ModelProvider,
     ModelResponse,
+    ProviderError,
+    ProviderUnreachable,
     Usage,
 )
 from hiveloom.models.router import ModelRouter, portable_messages
 from hiveloom.playbooks import PlaybookManager
 from hiveloom.private import RunBoundary
-from hiveloom.spec.schema import HarnessSpec
+from hiveloom.spec.schema import ContextConfig, HarnessSpec
 from hiveloom.tools.builtin import PROPOSE_MEMORY_TOOL, ProposeMemoryTool
 from hiveloom.tools.registry import SearchToolsTool, ToolError, ToolRegistry, ToolResult
 from hiveloom.verify.base import (
@@ -67,6 +70,9 @@ from hiveloom.verify.base import (
     invoke_verifier,
 )
 
+# Builtins whose ``path`` argument the compaction summary indexes (see
+# ``ContextManager.note_file_access``), with the verb the index shows.
+_FILE_TOOLS = {"file_read": "read", "file_write": "written"}
 _EVIDENCE_RECORD_LIMIT = 2_000
 _EVIDENCE_STRING_LIMIT = 4_000
 _EVIDENCE_LIST_LIMIT = 2_000
@@ -110,13 +116,24 @@ class RunResult(BaseModel):
     # truncated | stopped | error
     status: str
     output: str = ""
+    # Why a run ended as "error", as a kind a runner can branch on without
+    # reading `reason`: provider_unreachable | provider_error |
+    # context_overflow | policy (a policy hook failed on its own, at run
+    # start or around a model turn) | tool_abort | unknown. A delegated run
+    # adopts the peer's kind with its status. Empty for every other status.
+    failure_kind: str = ""
     turns: int = 0
+    # Compaction's summarization calls: paid for and journaled like any model
+    # call, but not turns, so they never spend ``loop.max_turns``.
+    compaction_calls: int = 0
     cost_usd: float = 0.0
     duration_seconds: float = 0.0
     run_id: str = ""
     trace_path: str = ""
     verdicts: list[VerdictResult] = Field(default_factory=list)
     reason: str = ""
+    # Run-start advisories that did not stop the run (a budget left at its default).
+    warnings: list[str] = Field(default_factory=list)
     # Structured tool side-products in dispatch order: {"kind", "data", "tool"}.
     # Populated even on a failed run — a turn that proposed something before
     # hitting max_turns still produced it.
@@ -141,6 +158,17 @@ class RunResult(BaseModel):
     def artifacts_of(self, kind: str) -> list[Any]:
         """The ``data`` payloads of every artifact of one kind, in order."""
         return [a["data"] for a in self.artifacts if a.get("kind") == kind]
+
+
+def _failure_kind(exc: BaseException) -> str:
+    """The kind of an exception that ended a run, by type, never by message."""
+    if isinstance(exc, ContextOverflowError):
+        return "context_overflow"
+    if isinstance(exc, ProviderUnreachable):
+        return "provider_unreachable"
+    if isinstance(exc, ProviderError):
+        return "provider_error"
+    return "unknown"
 
 
 class GuardrailHalt(RuntimeError):
@@ -248,6 +276,7 @@ class AgentLoop:
                 temperature=spec.model.temperature,
                 provider=spec.model.provider,
                 params=spec.model.params,
+                reasoning=spec.model.reasoning,
             ),
             provider,
         )
@@ -268,6 +297,7 @@ class AgentLoop:
         self._egress = EgressFilter(spec.egress, spec.logging.redact)
         self._state = RunState(tool_names=set(registry.names()))
         self._provider_calls: list[dict[str, Any]] = []
+        self._warnings: list[str] = []
         # Delegation bookkeeping. `depth`/`chain` come from the lineage this
         # run was started with, so an inherited chain is what depth and cycle
         # refusals are judged against — not something this run can restate.
@@ -426,6 +456,8 @@ class AgentLoop:
             },
         )
 
+        self._flag_default_context_budget()
+
         halt = self._guardrail_halt(lambda g: g.before_run(self._state))
         if halt is not None:
             return self._finish("guardrail_halt", reason=halt)
@@ -504,11 +536,18 @@ class AgentLoop:
         except GuardrailHalt as exc:
             return self._finish("guardrail_halt", reason=str(exc))
         except Exception as exc:  # noqa: BLE001 - surface as an error run, not a crash
-            return self._finish("error", reason=f"policy failed: {type(exc).__name__}: {exc}")
+            # A policy's own model call fails like the main loop's would; only
+            # a failure nothing else classifies is the policy's.
+            kind = _failure_kind(exc)
+            return self._finish(
+                "error",
+                reason=f"policy failed: {type(exc).__name__}: {exc}",
+                failure_kind="policy" if kind == "unknown" else kind,
+            )
 
         retries = 0
         last_verdicts: list[VerdictResult] = []
-        while self._state.model_calls < loop.max_turns:
+        while self._state.turns < loop.max_turns:
             # Turn boundary: the one point where outside control is consumed.
             # The state is coherent here — no model call or tool in flight.
             if self._control is not None:
@@ -530,16 +569,24 @@ class AgentLoop:
                     self._switch_playbook_from_operator(**request)
             truncation_exhausted = False
             policy_incomplete = False
+            in_policy_hook = True
             try:
                 self._policy.before_model_turn(self)
+                in_policy_hook = False
                 response = self.model_turn()
+                in_policy_hook = True
                 self._policy.after_model_turn(self, response)
             except StepPolicyHalt as exc:
                 return self._finish("step_failed", reason=str(exc))
             except GuardrailHalt as exc:
                 return self._finish("guardrail_halt", reason=str(exc))
             except Exception as exc:  # noqa: BLE001 - surface as an error run, not a crash
-                return self._finish("error", reason=f"{type(exc).__name__}: {exc}")
+                kind = _failure_kind(exc)
+                if kind == "unknown" and in_policy_hook:
+                    kind = "policy"
+                return self._finish(
+                    "error", reason=f"{type(exc).__name__}: {exc}", failure_kind=kind
+                )
 
             self._context.add_assistant(self.assistant_blocks(response))
 
@@ -549,7 +596,7 @@ class AgentLoop:
                 except StepPolicyHalt as exc:
                     return self._finish("step_failed", reason=str(exc))
                 except ToolAbort as exc:
-                    return self._finish("error", reason=str(exc))
+                    return self._finish("error", reason=str(exc), failure_kind="tool_abort")
                 if halt is not None:
                     return self._finish("guardrail_halt", reason=halt)
                 self._state.tool_turns += 1
@@ -594,9 +641,9 @@ class AgentLoop:
                 # records why the turn ended.
                 truncation_exhausted = (
                     self._state.truncated_turns > _MAX_TRUNCATED_TURNS
-                    or self._state.model_calls >= loop.max_turns
+                    or self._state.turns >= loop.max_turns
                 )
-                if not truncation_exhausted and self._state.model_calls < loop.max_turns:
+                if not truncation_exhausted and self._state.turns < loop.max_turns:
                     self._context.add_user(self._truncation_feedback())
                     continue
                 output = response.text
@@ -683,6 +730,31 @@ class AgentLoop:
                 if self._last_output_block
                 else ""
             ),
+        )
+
+    def _flag_default_context_budget(self) -> None:
+        """Say so when the input budget is the schema default and the model has more.
+
+        The default suits a small model; left in place on a 128K or 200K window
+        it compacts every few turns for no reason. The models.yaml entry knows
+        the window, so the run can tell the difference between a budget someone
+        chose and one nobody looked at.
+        """
+        budget = self._spec.context.max_input_tokens
+        if budget != ContextConfig.model_fields["max_input_tokens"].default:
+            return
+        model = self._router.config.id
+        info = ext.model_info(model)
+        window = info.context_window if info is not None else None
+        if window is None or window <= budget:
+            return
+        self._trace.emit(
+            "context_budget_default", model=model, max_input_tokens=budget, context_window=window
+        )
+        self._warnings.append(
+            f"context.max_input_tokens is the default {budget} while {model} declares a "
+            f"{window}-token context window; set it on purpose "
+            "(hiveloom set context.max_input_tokens <n>)"
         )
 
     # ------------------------------------------------------------------ #
@@ -868,7 +940,10 @@ class AgentLoop:
             config=config,
         )
         self._state.model_calls += 1
-        self._state.turns = self._state.model_calls
+        if phase == "compaction":
+            self._state.compaction_calls += 1
+        else:
+            self._state.turns += 1
         self._usage = self._usage + response.usage
         estimated_cost = self._router.provider.estimated_cost(
             response.usage, self._router.config.id, self._router.config.provider
@@ -883,6 +958,15 @@ class AgentLoop:
             "requested_model": self._router.config.id,
             "effective_model": response.model or None,
             "provider_request_id": response.provider_request_id or None,
+            "stop_reason": response.stop_reason,
+            # No text and no tool call: what a turn that spent its budget
+            # reasoning looks like from outside. Reasoning the provider salvaged
+            # into the text is still no answer.
+            "output_empty": (
+                not response.tool_calls
+                and (response.text_is_reasoning or not response.text.strip())
+            ),
+            "reasoning_sent": response.reasoning_sent,
             "usage": response.usage.model_dump(),
             "cost_usd": cost,
             "cost_source": cost_source,
@@ -922,6 +1006,7 @@ class AgentLoop:
             billed_currency=response.billed_currency or None,
             billed_cost_usd=response.billed_cost_usd,
             provider_metadata=response.provider_metadata,
+            reasoning_sent=response.reasoning_sent,
         )
         self._events.emit(
             "after_model_response",
@@ -978,6 +1063,17 @@ class AgentLoop:
 
     def _truncation_reason(self, *, verified: bool | None = None) -> str:
         tail = "; the last one's partial output did not verify" if verified is False else ""
+        last = self._provider_calls[-1] if self._provider_calls else {}
+        if last.get("stop_reason") == "max_tokens" and last.get("output_empty"):
+            # Name the cause rather than the symptom: a validator downstream of
+            # an empty answer would otherwise report only that nothing matched.
+            reasoning = last["usage"].get("reasoning_tokens", 0)
+            spent = f" ({reasoning} reasoning tokens)" if reasoning else ""
+            return (
+                f"the model's last turn hit model.max_tokens "
+                f"({self._router.config.max_tokens}) with no answer{spent}: raise "
+                f"model.max_tokens or set model.reasoning{tail}"
+            )
         return (
             f"{self._state.truncated_turns} consecutive turns hit the "
             f"{self._router.config.max_tokens}-token output ceiling{tail}"
@@ -1053,7 +1149,10 @@ class AgentLoop:
                     return reason, None
                 results.append(_blocked_result(call, reason))
                 continue
-            self._trace.emit("tool_call", name=call.name, input=call.input, id=call.id)
+            self._trace.emit(
+                "tool_call", name=call.name, input=call.input, id=call.id,
+                **({"arguments_error": call.arguments_error} if call.arguments_error else {}),
+            )
             result = self._execute_call(call)
             halt = self._finalize_call(call, result)
             if halt is not None:
@@ -1077,7 +1176,10 @@ class AgentLoop:
                     return reason, None
                 plan.append((call, reason))
                 continue
-            self._trace.emit("tool_call", name=call.name, input=call.input, id=call.id)
+            self._trace.emit(
+                "tool_call", name=call.name, input=call.input, id=call.id,
+                **({"arguments_error": call.arguments_error} if call.arguments_error else {}),
+            )
             plan.append((call, None))
 
         runnable = [(i, call) for i, (call, blocked) in enumerate(plan) if blocked is None]
@@ -1142,10 +1244,12 @@ class AgentLoop:
         decides how much of it the model carries.
         """
         content = result.content
+        handle = ""
         if self._spill is not None and call.name not in spill.EXEMPT_TOOLS:
             record = self._spill.spill(tool=call.name, content=content)
             if record is not None:
                 content = record.preview
+                handle = record.handle
                 # Deferred until now: the readers cost payload on every turn,
                 # and until something is spilled there is nothing to read.
                 self._registry.activate(list(spill.TOOL_NAMES))
@@ -1158,6 +1262,9 @@ class AgentLoop:
                     sha256=record.sha256,
                     omitted_bytes=record.omitted_bytes,
                 )
+        path = call.input.get("path")
+        if call.name in _FILE_TOOLS and not result.is_error and isinstance(path, str) and path:
+            self._context.note_file_access(path, _FILE_TOOLS[call.name], handle)
         return {"tool_use_id": call.id, "content": content, "is_error": result.is_error}
 
     def _preflight_call(self, call: Any) -> tuple[str, str] | None:
@@ -1472,7 +1579,7 @@ class AgentLoop:
             refused_reason=outcome.reason,
         )
         if not outcome.ok:
-            return ToolResult(content=outcome.reason, is_error=True, retryable=False)
+            return ToolResult(content=outcome.reason, is_error=True)
 
         self._apply_playbook_model(name)
         self._events.emit(
@@ -1847,7 +1954,13 @@ class AgentLoop:
                 f"{record.reason or record.status}"
             )
         )
-        return self._finish(status, output=output, reason=reason, verdicts=verdicts)
+        return self._finish(
+            status,
+            output=output,
+            reason=reason,
+            verdicts=verdicts,
+            failure_kind=record.failure_kind if status == "error" else "",
+        )
 
     def _escalate_on_verify_fail(self) -> RunResult | None:
         """One last hand-off after this harness has exhausted its own retries."""
@@ -1874,7 +1987,6 @@ class AgentLoop:
                     "the task yourself, or tell the user which harness would fit."
                 ),
                 is_error=True,
-                retryable=False,
             )
         header = (
             f"[{record.harness} run {record.run_id} finished: {record.status}, "
@@ -1884,8 +1996,6 @@ class AgentLoop:
         return ToolResult(
             content=f"{header}\n{body}",
             is_error=record.status != "success",
-            # Never retried automatically: a repeat is a second paid child run.
-            retryable=False,
         )
 
     def _handle_list_peers(self, candidates: list[PeerCandidate]) -> ToolResult:
@@ -2035,6 +2145,7 @@ class AgentLoop:
         output: str = "",
         reason: str = "",
         verdicts: list[VerdictResult] | None = None,
+        failure_kind: str = "",
     ) -> RunResult:
         duration_seconds = self._state.elapsed_seconds()
         verification = self._verification_summary(status)
@@ -2050,6 +2161,17 @@ class AgentLoop:
                 if call.get("effective_model")
             )
         )
+        call_models = [
+            ModelCallIdentity(
+                turn=call["turn"],
+                phase=call["phase"],
+                provider=call["provider"],
+                requested_model=call["requested_model"],
+                effective_model=call.get("effective_model"),
+            )
+            for call in self._provider_calls
+            if call.get("requested_model")
+        ]
         cost_sources = {call["cost_source"] for call in self._provider_calls}
         if not cost_sources:
             cost_source = "none"
@@ -2095,6 +2217,7 @@ class AgentLoop:
                 None,
             ),
             models_used=models_used,
+            call_models=call_models,
             started_at=self._started_at,
             finished_at=datetime.now(UTC).isoformat(),
             duration_ms=round(duration_seconds * 1000),
@@ -2108,7 +2231,9 @@ class AgentLoop:
             "run_finished",
             status=status,
             reason=reason,
+            failure_kind=failure_kind,
             turns=self._state.turns,
+            compaction_calls=self._state.compaction_calls,
             cost_usd=self._state.cost_usd,
             duration_seconds=duration_seconds,
             # The split between what this run spent itself and what it paid a
@@ -2138,6 +2263,7 @@ class AgentLoop:
             {
                 "status": status,
                 "reason": reason,
+                "failure_kind": failure_kind,
                 "turns": self._state.turns,
                 "cost_usd": self._state.cost_usd,
             },
@@ -2146,12 +2272,15 @@ class AgentLoop:
             status=status,
             output=output,
             turns=self._state.turns,
+            compaction_calls=self._state.compaction_calls,
             cost_usd=self._state.cost_usd,
             duration_seconds=duration_seconds,
             run_id=self._run_id,
             trace_path=str(self._trace.path),
             verdicts=verdicts or [],
             reason=reason,
+            warnings=list(self._warnings),
+            failure_kind=failure_kind,
             artifacts=list(self._state.artifacts),
             provider_calls=list(self._provider_calls),
             runtime_config=self._runtime_config,

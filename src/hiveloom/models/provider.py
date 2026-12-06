@@ -19,9 +19,11 @@ from __future__ import annotations
 import json
 import math
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from hiveloom.models.reasoning import ReasoningLevel
 
 Message = dict[str, Any]
 
@@ -73,6 +75,10 @@ class Usage(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    # Informational: tokens the model spent reasoning, when the provider reports
+    # them. Already counted in ``output_tokens`` — never add the two, and cost
+    # math ignores this field.
+    reasoning_tokens: int = 0
 
     def __add__(self, other: Usage) -> Usage:
         """Add provider-call usage without losing cache accounting."""
@@ -81,6 +87,7 @@ class Usage(BaseModel):
             output_tokens=self.output_tokens + other.output_tokens,
             cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
             cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+            reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
         )
 
 
@@ -90,12 +97,25 @@ class ContextOverflowError(RuntimeError):
     force a compaction and retry the turn rather than failing the run."""
 
 
+class ProviderError(RuntimeError):
+    """The provider answered, but not with a completion: an HTTP error status,
+    an error body, a body that is not a completion. ``RuntimeError`` so that
+    nothing catching the old bare errors breaks; typed so the agent loop can
+    name the failure kind without reading the message."""
+
+
+class ProviderUnreachable(ProviderError):
+    """No complete answer reached the client: a refused connection, a DNS
+    failure, a timeout, a reply cut off mid-body or a stream that stalled."""
+
+
 class ToolCall(BaseModel):
     """A normalized tool-use request from the model."""
 
     id: str
     name: str
     input: dict[str, Any] = Field(default_factory=dict)
+    arguments_error: Literal["", "invalid_json", "not_object"] = ""
 
 
 class ModelResponse(BaseModel):
@@ -136,6 +156,20 @@ class ModelResponse(BaseModel):
     provider_metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="Bounded JSON-safe routing/provenance metadata owned by the provider.",
+    )
+    reasoning_sent: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "The reasoning-control request fields this call actually sent "
+            "(keys and values; empty when none), after `model.params` overrides."
+        ),
+    )
+    text_is_reasoning: bool = Field(
+        default=False,
+        description=(
+            "True when `text` is reasoning salvaged from a reply whose answer "
+            "content was blank: the turn carries no final answer."
+        ),
     )
 
     @field_validator("billed_cost", "billed_cost_usd")
@@ -193,6 +227,9 @@ class ModelConfig(BaseModel):
     # Extra provider request fields from spec `model.params`, merged into the
     # call verbatim. Empty for every provider that does not need them.
     params: dict[str, Any] = Field(default_factory=dict)
+    # The spec's `model.reasoning`. "default" sends nothing; any other level is
+    # mapped to the field the provider's host reads (see models/reasoning.py).
+    reasoning: ReasoningLevel = "default"
 
     @field_validator("params")
     @classmethod

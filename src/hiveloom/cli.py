@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal as os_signal  # `signal` is a CLI command below
 import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +31,7 @@ from hiveloom import catalog as catalog_mod
 from hiveloom import construct
 from hiveloom.errors import ExitCode, HiveloomError, ProposalQueueError, SpecError
 from hiveloom.spec import annotate
-from hiveloom.spec.loader import validate_harness
+from hiveloom.spec.loader import spec_warnings, validate_harness
 
 _RUN_STATUS_EXIT = {
     "success": ExitCode.OK,
@@ -160,6 +163,67 @@ def _guard(json_output: bool):
             _fail(message, json_output, ExitCode.RUNTIME_ERROR)
 
     return _Guard()
+
+
+@contextmanager
+def _stop_on_signal(eval_run_id: str, json_output: bool):
+    """Make SIGINT, SIGTERM and SIGHUP stop an eval the same way, then leave at once.
+
+    The runner records the interrupt on the manifest before re-raising. The
+    worker threads cannot be stopped mid provider call and Python would join
+    them at exit, so the process leaves through ``os._exit`` once that record
+    is on disk: the sockets close with the process, which is all a client can
+    do about a generation already in progress.
+
+    The first signal starts the record; a second one leaves at once, record
+    or not, so an operator is never stuck behind a hung write. A signal the
+    caller ignored on purpose stays ignored: ``nohup`` ignores SIGHUP so an
+    eval outlives its terminal.
+    """
+    from hiveloom.eval_runner import manifest_path
+
+    previous: dict[int, Any] = {}
+
+    def _leave(_signum, _frame) -> None:
+        os._exit(ExitCode.INTERRUPTED)
+
+    def _interrupt(_signum, _frame) -> None:
+        for signum in tuple(previous):
+            os_signal.signal(signum, _leave)
+        raise KeyboardInterrupt
+
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            signum = getattr(os_signal, name, None)
+            if signum is not None and os_signal.getsignal(signum) != os_signal.SIG_IGN:
+                previous[signum] = os_signal.signal(signum, _interrupt)
+    try:
+        yield
+    except (KeyboardInterrupt, typer.Abort):
+        # typer.Abort is what click raises for Ctrl-C at the trust prompt.
+        # Whatever goes wrong while telling the operator (a hung-up terminal
+        # raises on write), the process still leaves.
+        try:
+            payload: dict[str, Any] = {"ok": False, "status": "interrupted"}
+            if manifest_path(eval_run_id).exists():
+                payload["eval_run_id"] = eval_run_id
+                payload["error"] = (
+                    f"interrupted; resume with: hiveloom eval resume {eval_run_id}"
+                )
+            else:
+                payload["error"] = "interrupted before the eval started; nothing to resume"
+            if json_output:
+                _emit_json(payload)
+            else:
+                _err_console.print(f"[yellow]{payload['error']}[/yellow]")
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os._exit(ExitCode.INTERRUPTED)
+    finally:
+        for signum, handler in previous.items():
+            if handler is not None:
+                os_signal.signal(signum, handler)
 
 
 # --------------------------------------------------------------------------- #
@@ -593,10 +657,15 @@ def validate(
     with _guard(json_output):
         trust_mod.ensure_trusted(harness_dir, _trust_prompt(json_output))
         spec = validate_harness(harness_dir)
+        warnings = spec_warnings(spec)
         if json_output:
-            _emit_json({"ok": True, "name": spec.name, "message": "harness is valid"})
+            _emit_json(
+                {"ok": True, "name": spec.name, "message": "harness is valid", "warnings": warnings}
+            )
         else:
             _console.print(f"[green]valid[/green] — {spec.name}")
+            for warning in warnings:
+                _console.print(f"[yellow]warning:[/yellow] {warning}")
 
 
 @app.command()
@@ -1377,6 +1446,8 @@ def run(
                 _emit_json({"ok": True, "dry_run": True, **info})
             else:
                 _console.print(f"[bold]dry run[/bold] — {info['name']} ({info['model']})")
+                for warning in info["warnings"]:
+                    _console.print(f"[yellow]warning:[/yellow] {warning}")
                 _console.print(f"system:\n{info['system']}")
                 _console.print(f"tools: {[t['name'] for t in info['tools']]}")
                 if info.get("steps"):
@@ -1454,6 +1525,8 @@ def run(
                 _console.print(result.output)
             if result.reason:
                 _console.print(f"reason: {result.reason}")
+            for warning in result.warnings:
+                _console.print(f"[yellow]warning:[/yellow] {warning}")
         if sync:
             from hiveloom import cloud as cloud_mod
 
@@ -2219,6 +2292,12 @@ def stats(
     include_friction: bool = typer.Option(
         False, "--include-friction", help="Include indexed retries and recovered failures."
     ),
+    friction_by_component: bool = typer.Option(
+        False,
+        "--friction-by-component",
+        help="Include per-component friction (which specific mechanism, "
+        "e.g. tool_error on http_get).",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
     """Show Hive stats for a harness: success rate, cost, and turns per version.
@@ -2245,11 +2324,18 @@ def stats(
             recent = hive.recent_failures(key, 5)
             outcomes = hive.outcome_summary(key)
             friction = hive.friction_summary(key) if include_friction else None
+            components = (
+                hive.friction_by_component(key)
+                if include_friction or friction_by_component
+                else None
+            )
 
         if json_output:
             payload = {"ok": True, **summary, "recent_failures": recent, "outcomes": outcomes}
             if friction is not None:
                 payload["friction"] = friction
+            if components is not None:
+                payload["friction_by_component"] = components
             _emit_json(payload)
             return
 
@@ -2342,6 +2428,24 @@ def stats(
                         str(row["unrecovered"]),
                     )
                 _console.print(table)
+        if components:
+            table = Table(title="friction by component")
+            table.add_column("component", style="cyan")
+            table.add_column("category", style="yellow")
+            table.add_column("events", justify="right")
+            table.add_column("runs", justify="right")
+            table.add_column("failed runs", justify="right", style="red")
+            table.add_column("recovered", justify="right")
+            for row in components:
+                table.add_row(
+                    str(row["component"]),
+                    row["category"],
+                    str(row["events"]),
+                    str(row["runs"]),
+                    str(row["failed_runs"]),
+                    str(row["recovered"] or 0),
+                )
+            _console.print(table)
         sigs = summary["failure_signatures"]
         if sigs["verdicts"]:
             _console.print("[yellow]top failure verdicts:[/yellow]")
@@ -2452,25 +2556,32 @@ def eval_run_command(
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
     """Run a model/case/repetition matrix with an atomic resumable manifest."""
-    from hiveloom.eval_runner import run_eval
+    from hiveloom.eval_runner import new_eval_run_id, run_eval
 
     with _guard(json_output):
         approval = (lambda _path: True) if approve else _trust_prompt(json_output)
-        manifest = run_eval(
-            path,
-            model_override=model,
-            provider_override=provider,
-            repetitions=repetitions,
-            concurrency=concurrency,
-            infrastructure_retries=infrastructure_retries,
-            approve_trust=approval,
-        )
+        eval_run_id = new_eval_run_id()
+        with _stop_on_signal(eval_run_id, json_output):
+            manifest = run_eval(
+                path,
+                model_override=model,
+                provider_override=provider,
+                repetitions=repetitions,
+                concurrency=concurrency,
+                infrastructure_retries=infrastructure_retries,
+                approve_trust=approval,
+                eval_run_id=eval_run_id,
+            )
         _emit_eval_manifest(manifest, json_output)
 
 
 @eval_app.command("resume")
 def eval_resume_command(
     eval_run_id: str = typer.Argument(..., help="Eval run id from the manifest."),
+    infrastructure_retries: int | None = typer.Option(
+        None, "--infrastructure-retries", min=0, max=20,
+        help="Raise the total per-cell retry ceiling; existing attempts are retained.",
+    ),
     approve: bool = typer.Option(False, "--approve", help="Trust referenced local code."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
@@ -2479,7 +2590,10 @@ def eval_resume_command(
 
     with _guard(json_output):
         approval = (lambda _path: True) if approve else _trust_prompt(json_output)
-        manifest = resume_eval(eval_run_id, approve_trust=approval)
+        with _stop_on_signal(eval_run_id, json_output):
+            manifest = resume_eval(
+                eval_run_id, approve_trust=approval, infrastructure_retries=infrastructure_retries
+            )
         _emit_eval_manifest(manifest, json_output)
 
 
@@ -2992,6 +3106,7 @@ def evolve(
                 proposal,
                 hive=hive,
                 approve_code=_make_approve_code(base, json_output=json_output),
+                approve_prose=_make_approve_prose(base, json_output=json_output),
                 apply_yaml=apply_yaml,
             )
 
@@ -3077,7 +3192,8 @@ def _emit_proposal_created(record: Any, json_output: bool) -> None:
     _console.print(
         f"[green]queued[/green] proposal {record.id} — "
         f"{len(gate.accepted)} accepted, {len(gate.rejected)} rejected, "
-        f"{len(gate.code_changes)} code change(s) pending review"
+        f"{len(gate.code_changes)} code and "
+        f"{len(gate.prose_changes)} prose change(s) pending review"
     )
 
 
@@ -3089,11 +3205,13 @@ def _confirm_apply_yaml(yes: bool, json_output: bool) -> bool:
 
 
 def _print_apply_leftovers(result: Any) -> None:
-    """Print an ApplyResult's rejected paths and any code changes still awaiting approval."""
+    """Print rejected paths and file changes still awaiting approval."""
     for rej in result.rejected:
         _console.print(f"  [red]rejected[/red] {rej['path']}: {rej['reason']}")
     for pending in result.pending_code:
         _console.print(f"  [dim]pending code approval[/dim] {pending}")
+    for pending in result.pending_prose:
+        _console.print(f"  [dim]pending prose approval[/dim] {pending}")
 
 
 def _make_approve_code(
@@ -3115,6 +3233,26 @@ def _make_approve_code(
         _console.print(f"[yellow]code change[/yellow] {resolved}: {change.rationale}")
         _console.print(change.source)
         return typer.confirm(f"Apply regenerated code to {resolved}?", default=False)
+
+    return approve
+
+
+def _make_approve_prose(
+    harness_dir: Path, *, json_output: bool, allowlist: set[str] | None = None
+) -> Any:
+    """Build a prompt-file approval callback separate from executable code."""
+    from hiveloom.evolve import resolve_code_change_path
+    from hiveloom.evolve.evolver import ProseChange
+
+    def approve(change: ProseChange) -> bool:
+        if change.file in (allowlist or ()):
+            return True
+        if json_output:
+            return False
+        resolved = resolve_code_change_path(harness_dir, change.file)
+        _console.print(f"[yellow]prose change[/yellow] {resolved}: {change.rationale}")
+        _console.print(change.source)
+        return typer.confirm(f"Apply prompt prose to {resolved}?", default=False)
 
     return approve
 
@@ -3192,12 +3330,17 @@ def proposals_show_cmd(
         _console.print(f"rationale: {record.rationale}")
         _console.print(
             f"gate: {len(gate.accepted)} accepted, {len(gate.rejected)} rejected, "
-            f"{len(gate.code_changes)} code change(s)"
+            f"{len(gate.code_changes)} code change(s), "
+            f"{len(gate.prose_changes)} prose change(s)"
         )
         for rej in gate.rejected:
             _console.print(f"  [red]rejected[/red] {rej['path']}: {rej['reason']}")
         for change in gate.code_changes:
             _console.print(f"  [yellow]code change[/yellow] {change.file}: {change.rationale}")
+        for change in gate.prose_changes:
+            _console.print(
+                f"  [yellow]prose change[/yellow] {change.file}: {change.rationale}"
+            )
         apply_result = record.apply_result
         if apply_result is not None:
             _console.print(f"resolved_at: {record.resolved_at}")
@@ -3208,11 +3351,18 @@ def proposals_show_cmd(
 def proposals_apply_cmd(
     harness_dir: str = typer.Argument(..., help="Harness directory to apply into."),
     proposal_id: str = typer.Argument(..., help="Proposal id to apply."),
-    yes: bool = typer.Option(False, "--yes", help="Auto-apply YAML changes (never code)."),
+    yes: bool = typer.Option(
+        False, "--yes", help="Auto-apply YAML changes (never code or prose)."
+    ),
     approve_code_arg: str | None = typer.Option(
         None,
         "--approve-code",
         help="Comma-separated file paths to approve for code changes.",
+    ),
+    approve_prose_arg: str | None = typer.Option(
+        None,
+        "--approve-prose",
+        help="Comma-separated declared playbook prompt files to approve.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
@@ -3224,9 +3374,9 @@ def proposals_apply_cmd(
     is exempt, since ``memory.entries.+`` resolves at apply time). Review with
     ``proposals show`` first: YAML changes apply with ``--yes`` or interactive
     confirmation, same as ``evolve`` (asked only after the trust/existence/
-    staleness checks above pass); code changes need per-file ``--approve-code``
-    or interactive y/n, fed from the proposal's stored gate result rather than
-    a fresh propose.
+    staleness checks above pass); code and prose changes need their per-file
+    approval flags (``--approve-code``, ``--approve-prose``) or an interactive
+    y/n, fed from the stored gate result rather than a fresh proposal.
 
     ``--json`` is non-interactive, so there is no confirmation to give: asking
     it to apply gated YAML changes without ``--yes`` is a usage error (exit 3)
@@ -3241,8 +3391,16 @@ def proposals_apply_cmd(
         if approve_code_arg
         else None
     )
+    approved_prose = (
+        {path for item in approve_prose_arg.split(",") if (path := item.strip())}
+        if approve_prose_arg
+        else None
+    )
     approve = _make_approve_code(
         Path(harness_dir), json_output=json_output, allowlist=approved_files
+    )
+    approve_prose = _make_approve_prose(
+        Path(harness_dir), json_output=json_output, allowlist=approved_prose
     )
 
     with _guard(json_output):
@@ -3266,6 +3424,7 @@ def proposals_apply_cmd(
                 harness_dir,
                 proposal_id,
                 approve_code=approve,
+                approve_prose=approve_prose,
                 confirm_apply_yaml=lambda: _confirm_apply_yaml(yes, json_output),
             )
         if json_output:

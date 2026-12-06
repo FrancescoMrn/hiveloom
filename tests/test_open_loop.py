@@ -12,6 +12,7 @@ from hiveloom.context.manager import CompactionMethod, ContextManager
 from hiveloom.errors import SpecError
 from hiveloom.events import EventBus, build_event_bus
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.models.openai_compat import normalize_openai_response
 from hiveloom.spec.loader import load_spec, validate_harness
 from hiveloom.spec.schema import CompactionConfig, HarnessSpec, LoopConfig
 from hiveloom.tools.registry import Tool, ToolResult, build_registry
@@ -23,6 +24,28 @@ def _events(trace_path: str) -> list[dict]:
 
 def _no_verify(harness_dir: Path) -> None:
     construct.set_field(harness_dir, "loop.require_verification", "false")
+
+
+@pytest.mark.parametrize("execution", ["sequential", "parallel"])
+def test_tool_trace_preserves_argument_diagnostics_without_raw_payload(harness_dir, execution):
+    _no_verify(harness_dir)
+    construct.set_field(harness_dir, "loop.tool_execution", execution)
+    construct.add_tool(harness_dir, builtin="file_read")
+    (harness_dir / "notes.txt").write_text("a valid read")
+    response = normalize_openai_response({"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": "", "tool_calls": [
+            {"id": "bad", "function": {"name": "file_read", "arguments": "{PRIVATE-ARGUMENT"}},
+            {"id": "ok", "function": {"name": "file_read", "arguments": '{"path":"notes.txt"}'}},
+        ]}}]})
+    provider = FakeModelProvider([response, text_response("done")])
+    result = runner.run_harness(harness_dir, "go", provider=provider)
+    calls = [event["payload"] for event in _events(result.trace_path)
+             if event["type"] == "tool_call"]
+    assert calls == [
+        {"id": "bad", "name": "file_read", "input": {}, "arguments_error": "invalid_json"},
+        {"id": "ok", "name": "file_read", "input": {"path": "notes.txt"}},
+    ]
+    assert "PRIVATE-ARGUMENT" not in Path(result.trace_path).read_text()
 
 
 def _tool_result_blocks(provider: FakeModelProvider) -> list[dict]:
@@ -136,7 +159,7 @@ def test_tool_error_abort_stops_the_run(harness_dir: Path):
     assert "file_read" in result.reason
 
 
-def test_tool_error_retry_once_retries_before_surface_to_model(harness_dir: Path):
+def test_retry_once_does_not_repeat_a_deterministic_tool_error(harness_dir: Path):
     _no_verify(harness_dir)
     construct.add_tool(harness_dir, builtin="file_read")
     construct.set_field(harness_dir, "loop.on_tool_error", "retry_once")
@@ -147,7 +170,72 @@ def test_tool_error_retry_once_retries_before_surface_to_model(harness_dir: Path
     result = runner.run_harness(harness_dir, "go", provider=provider)
 
     assert result.status == "success"
+    assert "tool_retry" not in [event["type"] for event in _events(result.trace_path)]
+    assert "file not found: missing.txt" in _tool_result_blocks(provider)[0]["content"]
+
+
+_FLAKY_TOOL = '''
+from hiveloom.tools import tool
+from hiveloom.tools.registry import ToolError
+
+_calls = {"n": 0}
+
+
+@tool(description="Fails once with a transient error, then answers.")
+def flaky(query: str = "") -> str:
+    _calls["n"] += 1
+    if _calls["n"] == 1:
+        raise ToolError("upstream timed out", retryable=True)
+    return "answer"
+'''
+
+
+def test_retry_once_repeats_a_transient_tool_error(harness_dir: Path):
+    _no_verify(harness_dir)
+    (harness_dir / "tools").mkdir(exist_ok=True)
+    (harness_dir / "tools" / "flaky.py").write_text(_FLAKY_TOOL, encoding="utf-8")
+    construct.add_tool(harness_dir, code="tools/flaky.py:flaky", description="Flaky.")
+    construct.set_field(harness_dir, "loop.on_tool_error", "retry_once")
+    provider = FakeModelProvider(
+        [tool_response("flaky", {"query": "q"}), text_response("done")]
+    )
+
+    result = runner.run_harness(harness_dir, "go", provider=provider)
+
+    assert result.status == "success"
     assert "tool_retry" in [event["type"] for event in _events(result.trace_path)]
+    assert _tool_result_blocks(provider)[0]["content"] == "answer"
+
+
+_NOT_FOUND_TOOL = '''
+from hiveloom.tools import tool
+from hiveloom.tools.registry import ToolResult
+
+_calls = {"n": 0}
+
+
+@tool(description="Reports a missing record as an error result.")
+def lookup(key: str = "") -> ToolResult:
+    _calls["n"] += 1
+    return ToolResult(content=f"record not found (call {_calls['n']})", is_error=True)
+'''
+
+
+def test_retry_once_does_not_repeat_a_returned_error_result(harness_dir: Path):
+    _no_verify(harness_dir)
+    (harness_dir / "tools").mkdir(exist_ok=True)
+    (harness_dir / "tools" / "lookup.py").write_text(_NOT_FOUND_TOOL, encoding="utf-8")
+    construct.add_tool(harness_dir, code="tools/lookup.py:lookup", description="Lookup.")
+    construct.set_field(harness_dir, "loop.on_tool_error", "retry_once")
+    provider = FakeModelProvider(
+        [tool_response("lookup", {"key": "k"}), text_response("done")]
+    )
+
+    result = runner.run_harness(harness_dir, "go", provider=provider)
+
+    assert result.status == "success"
+    assert "tool_retry" not in [event["type"] for event in _events(result.trace_path)]
+    assert _tool_result_blocks(provider)[0]["content"] == "record not found (call 1)"
 
 
 def test_max_turns_preserves_the_last_verification_verdict(harness_dir: Path):
@@ -477,6 +565,93 @@ def test_summarization_compaction_is_costed_as_a_model_call(harness_dir: Path):
     assert result.cost_usd == pytest.approx(0.0006)
     responses = [event for event in _events(result.trace_path) if event["type"] == "model_response"]
     assert any(event["payload"]["phase"] == "compaction" for event in responses)
+
+
+def _compacting_run(harness_dir: Path, *, max_turns: int) -> tuple[FakeModelProvider, object]:
+    """A run that reads one file, then compacts before its second (final) turn."""
+    _no_verify(harness_dir)
+    construct.add_tool(harness_dir, builtin="file_read")
+    construct.set_field(harness_dir, "context.max_input_tokens", "1")
+    construct.set_field(harness_dir, "context.compaction.trigger_at_pct", "1")
+    construct.set_field(harness_dir, "loop.max_turns", str(max_turns))
+    (harness_dir / "notes.txt").write_text("alpha beta", encoding="utf-8")
+    provider = FakeModelProvider(
+        [
+            tool_response("file_read", {"path": "notes.txt"}, call_id="c1"),
+            text_response("compressed history"),
+            text_response("done"),
+        ]
+    )
+    return provider, runner.run_harness(harness_dir, "go", provider=provider)
+
+
+def test_compaction_does_not_consume_the_turn_budget(harness_dir: Path):
+    # Two act turns and one compaction call: `max_turns: 2` must still finish,
+    # and report turns=2, not 3.
+    provider, result = _compacting_run(harness_dir, max_turns=2)
+
+    assert result.status == "success"
+    assert len(provider.calls) == 3  # tool turn, compaction, final turn
+    assert (result.turns, result.compaction_calls) == (2, 1)
+    finished = next(e for e in _events(result.trace_path) if e["type"] == "run_finished")
+    assert finished["payload"]["turns"] == 2
+    assert finished["payload"]["compaction_calls"] == 1
+    assert runner.run_result_payload(result)["compaction_calls"] == 1
+
+
+def test_compaction_summary_indexes_the_files_the_run_touched(harness_dir: Path):
+    _, result = _compacting_run(harness_dir, max_turns=16)
+
+    # The last compaction: an earlier one fires on turn 1 with nothing to summarize.
+    compaction = [e for e in _events(result.trace_path) if e["type"] == "context_compaction"][-1]
+    summary = next(
+        m["content"]
+        for m in compaction["payload"]["messages"]
+        if isinstance(m.get("content"), str)
+        and m["content"].startswith("[summary of earlier turns]")
+    )
+    assert summary.startswith("[summary of earlier turns]\ncompressed history")
+    assert summary.endswith("# Files touched\n- notes.txt (read)")
+
+
+def _declare_window(model_id: str, context_window: int) -> None:
+    ext.ensure_environment_loaded()
+    ext.ExtensionAPI(source="test:window").register_model(
+        ext.ModelInfo(id=model_id, provider="claude", context_window=context_window)
+    )
+
+
+def test_a_default_context_budget_is_flagged_when_the_model_window_is_larger(harness_dir: Path):
+    _no_verify(harness_dir)
+    _declare_window("claude-haiku-4-5", 200_000)
+
+    result = runner.run_harness(
+        harness_dir, "go", provider=FakeModelProvider([text_response("done")])
+    )
+
+    flagged = [e for e in _events(result.trace_path) if e["type"] == "context_budget_default"]
+    assert [e["payload"] for e in flagged] == [
+        {"model": "claude-haiku-4-5", "max_input_tokens": 30000, "context_window": 200_000}
+    ]
+    assert result.warnings == [
+        "context.max_input_tokens is the default 30000 while claude-haiku-4-5 declares a "
+        "200000-token context window; set it on purpose "
+        "(hiveloom set context.max_input_tokens <n>)"
+    ]
+    assert runner.run_result_payload(result)["warnings"] == result.warnings
+
+
+def test_an_explicit_context_budget_is_not_flagged(harness_dir: Path):
+    _no_verify(harness_dir)
+    _declare_window("claude-haiku-4-5", 200_000)
+    construct.set_field(harness_dir, "context.max_input_tokens", "120000")
+
+    result = runner.run_harness(
+        harness_dir, "go", provider=FakeModelProvider([text_response("done")])
+    )
+
+    assert not [e for e in _events(result.trace_path) if e["type"] == "context_budget_default"]
+    assert result.warnings == []
 
 
 # --------------------------------------------------------------------------- #

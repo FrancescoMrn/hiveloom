@@ -25,9 +25,10 @@ The running deployment does **not** evolve itself:
   The evolver can never change `id`, `guardrails`, `model`, `logging.redact`,
   `extensions`, `hooks`, `mcp_servers`, `evolution.auto_propose`,
   `evolution.trace_excerpts`, `evolution.objectives`, or the `memory` budgets;
-  regenerated code hooks require explicit y/n approval; every applied change
-  bumps an `# evolved: N` counter and records old→new version hashes in the
-  Hive.
+  regenerated code hooks require code approval (`--approve-code`); declared
+  playbook prompt files use a separate prose approval (`--approve-prose`).
+  Every applied change bumps an `# evolved: N` counter and records old→new
+  version hashes in the Hive.
 
 "Still evolving" therefore means the harness *emits the signal* (traces) wherever
 it runs, and you close the loop deliberately — not that it mutates live.
@@ -99,6 +100,21 @@ interactive `y`. Declining applies nothing and leaves the proposal `pending`,
 so it is still there to apply later. `--json` cannot prompt, so
 `proposals apply --json` without `--yes` is a usage error (exit 3) rather than
 a call that resolves the row without applying it.
+
+A proposal can replace a Markdown prompt already declared by a playbook. The
+proposal stores that replacement under `prose_changes`, separate from
+executable `code_changes`. Apply it with an interactive confirmation or an
+explicit allowlist:
+
+```text
+hiveloom proposals apply ./harness <id> \
+  --approve-prose playbooks/targeting.md --json
+```
+
+The prose route accepts only prompt files named by the current validated spec.
+Playbook `on_enter` and `on_exit` hooks still require code approval
+(`--approve-code`), and an undeclared Markdown path is rejected by the gate.
+Neither approval implies the other, and `--yes` covers YAML only.
 
 Queued proposals are never auto-applied: a human always calls `proposals
 apply` or `proposals reject`. The one loop that applies on its own is the
@@ -309,6 +325,11 @@ evolution:
     min_failures: 5       # non-success runs of THIS version, since the last auto-proposal
     cooldown_hours: 24.0  # minimum gap between auto-drafted proposals
     model: null            # strong-model override; else the CLI/env default
+    friction_trigger:      # optional; absent = disabled
+      category: tool_error # unset counts any category
+      component: null      # unset counts any component (e.g. a tool name)
+      min_events: 5        # matching friction events of THIS version, since the last auto-proposal
+      cooldown_hours: null # unset inherits cooldown_hours, which is also its floor
 ```
 
 This is a synchronous check at the tail of every completed `hiveloom run` —
@@ -329,6 +350,17 @@ there's always a real floor on how often a harness can auto-draft. Each
 qualifying failing run costs a strong-model call unless the dedup pre-check
 catches it, so this is partly a spend guard; `min_failures` is the
 complementary throttle if you want a different shape of restraint.
+
+`friction_trigger` is a second gate for problems that do not end in failure:
+a tool error the model recovered from, a verifier retry that eventually
+passed. When set, the check also runs after a **successful** run and drafts
+once the indexed friction matching `category`/`component` (the same events
+`hiveloom friction` lists, scoped to the current version and to runs since the
+last auto-proposal) reaches `min_events`. Both gates share one cooldown — the
+time since the last `trigger="auto"` proposal — so a friction draft holds back
+a failure draft and vice versa. The trigger's `cooldown_hours` can only
+lengthen that gap: the top-level `cooldown_hours` is always its floor. The
+draft, the dedup, and the "only ever drafts" guarantee are unchanged.
 
 If you'd rather not pay this tail latency inside every run, leave
 `auto_propose` off and instead schedule `hiveloom evolve <dir> --propose`

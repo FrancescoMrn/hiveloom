@@ -98,7 +98,7 @@ uses.
 | `POST /evolve/propose` | `evolve` | Drafts and queues a proposal (`trigger="http"`); never applies. |
 | `GET /proposals` | `read` | List queued proposals for this harness (optional `?status=`). |
 | `GET /proposals/{id}` | `read` | Show one proposal, bound to the served harness; 404 if unknown or if it belongs to a different harness. |
-| `POST /proposals/{id}/apply` | `evolve` | Apply a queued proposal (bound to the served harness). Body: `{"approve_code": [...], "apply_yaml": bool}` — the HTTP substitute for interactive y/n; anything not listed in `approve_code` stays pending. |
+| `POST /proposals/{id}/apply` | `evolve` | Apply a queued proposal (bound to the served harness). Body: `{"approve_code": [...], "approve_prose": [...], "apply_yaml": bool}` — the HTTP substitute for interactive y/n; a code change not listed in `approve_code`, or a declared playbook prompt change not listed in `approve_prose`, stays pending. |
 | `POST /proposals/{id}/reject` | `evolve` | Reject a queued proposal, bound to the served harness. Body: `{"reason": "..."}`. |
 
 `POST /set`'s `value` is an already-typed JSON value (a number stays a

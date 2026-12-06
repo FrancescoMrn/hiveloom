@@ -7,6 +7,200 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-06
+
+The evidence-driven iteration release: start from a problem, make acceptance
+criteria explicit, and explore candidate solutions through bounded experiments.
+Reasoning controls, clearer tool failures, durable eval checkpoints, and
+reviewed playbook prose edits make those iterations easier to run and inspect.
+Historical benchmark results are not fresh measurements of this release.
+
+### Added
+
+- Evolution can now rewrite Markdown files already declared as playbook
+  prompts through a separate `prose_changes` channel with its own approval:
+  `proposals apply --approve-prose` (and `approve_prose` over HTTP and in the
+  Workbench), distinct from `--approve-code` for validator/hook source.
+  Undeclared files are rejected by the gate, and queued prompt edits stored in
+  `code_changes` are reclassified there, so a prose approver can never apply
+  executable code (and a code approver never applies prose).
+- The `run` and HTTP `/run` result payloads now carry a top-level `cost_source`
+  (`billed` / `estimated` / `mixed` / `none`), so a user can tell at a glance
+  whether a run's `cost_usd` was charged by a real provider or only estimated
+  (e.g. local models). The value is read from the run's execution envelope, with
+  `none` as the default for a result that predates the envelope. Eval reports
+  already grouped costs by source, so no eval change was needed.
+- `hiveloom stats` gains an opt-in `--friction-by-component` flag that surfaces
+  per-`(category, component)` friction (e.g. `tool_error` on `http_get`), as a
+  JSON key `friction_by_component` and a console sub-table, complementing the
+  existing per-category `--include-friction` view.
+- Opt-in `ppc` research strategy: independent procedure/domain proposals,
+  working-case probe comparisons, and one evidence-cited composition before
+  selection. `ppc_select` provides the no-composer ablation. Existing budget,
+  mutation gates, sealed confirmation and review-queue promotion still apply.
+  Includes a synthetic saved-page extraction pilot; real-model benefit has
+  not been measured.
+- Optional `evolution.auto_propose.friction_trigger` (`category`, `component`,
+  `min_events`, `cooldown_hours`): auto-draft a proposal when matching friction
+  of the current version crosses a threshold, even after a successful or
+  recovered run. It shares the `trigger=auto` cooldown with the failure gate,
+  and the top-level `cooldown_hours` is its floor. Disabled when absent.
+- Per-call model identity in eval reports. `RunExecutionEnvelope.call_models`
+  (and the `run_finished` event's `execution`) lists every provider call's
+  requested and effective model, in order and not deduplicated; eval cells
+  persist it as `call_models`. `eval report` adds `cells.identity_missing_count`,
+  `cells.identity_mixed_count`, `cell_identity_missing` (each flagged cell with a
+  `reason` of `no_model_calls`, `call_without_effective_model`, or
+  `no_effective_model`) and `cell_identities`, and the Markdown report warns
+  when a cell ran without a model identity. A cell that served no model is
+  flagged instead of being silently dropped from `effective_models`, which is
+  unchanged. Pending and infrastructure-error cells are not flagged. A manifest
+  whose cells reported `call_models` cannot be resumed by an older release.
+- **`model.reasoning`: one setting for how much the model thinks.** `none`,
+  `minimal`, `low`, `medium` or `high` is mapped to the field each host reads
+  (OpenAI `reasoning_effort`, OpenRouter's `reasoning` object, vLLM-style
+  `reasoning_effort` plus `chat_template_kwargs.enable_thinking`, Claude's
+  adaptive thinking and effort). Providers declare a `reasoning_style` in
+  `models.yaml` or `register_provider`; a host with no control rejects a level
+  instead of ignoring it, and an explicit `model.params` key still wins. The
+  default, `default`, sends nothing, so existing harnesses run unchanged.
+- **Reasoning is visible in the run record.** `usage.reasoning_tokens` (already
+  part of `output_tokens`, cost unchanged), and per provider call `stop_reason`,
+  `output_empty` and `reasoning_sent`.
+- **An empty turn cut off at `model.max_tokens` is named.** The run ends
+  `truncated` with a reason that says the budget was spent with no answer, and
+  how many reasoning tokens it went on.
+- **`validate` and `run --dry-run` warn** when a model known to reason
+  (`reasoning: true` in the model registry) runs with `model.reasoning` left at
+  `default` and `model.max_tokens` under 2048. `validate --json` and the dry-run
+  output gain a `warnings` list.
+- `RunResult.failure_kind` names why a run ended as `error`
+  (`provider_unreachable`, `provider_error`, `context_overflow`, `policy`,
+  `tool_abort`, `unknown`), set from the exception's type rather than its
+  message; a delegated run adopts the peer's kind with its status. It rides the
+  `run_finished` journal event, the `--json` run output,
+  the MCP run result and the eval cell record, so a runner can separate
+  infrastructure failures from the agent's own outcome. Provider failures are
+  now typed
+  (`ProviderError`, `ProviderUnreachable`), both `RuntimeError` subclasses.
+
+### Changed
+
+- Routine CI runs once per PR update, cancels superseded runs, and selects
+  expensive jobs from changed paths. The supported Python matrix remains;
+  coverage is collected once, and installed-wheel QA subsumes the duplicate
+  harness-validation job. Manual and merge-queue checks run the full set.
+- Compaction's summarization calls no longer spend `loop.max_turns`: `turns`
+  counts act turns only, and `RunResult.compaction_calls` (also on the
+  `run_finished` event and the CLI JSON) reports the compaction calls. A run
+  can no longer end with `turns` above `max_turns`.
+- A compaction that applies a summary (the `summarize` method, or a
+  `before_compaction` hook supplying one) appends a `# Files touched` index (the paths read or
+  written through `file_read`/`file_write`, with their spill handles) to the
+  summary, so the model does not re-read the same files after every compaction.
+- A run whose `context.max_input_tokens` is still the schema default while the
+  model declares a larger `context_window` emits a `context_budget_default`
+  event and a warning on `RunResult.warnings` and the CLI.
+
+- The `shell` tool's description carries the allowlist, a refusal names the
+  allowed forms of the command the model tried (and that pipes are never
+  interpreted), a rule naming a program the machine cannot start is
+  logged when the tool is built, a rule the tool would never run (an
+  interpreter, or `find` with `-exec`/`-delete`) now fails validation instead
+  of being advertised, and a result with stderr puts it before stdout
+  under `[stderr]`/`[stdout]` labels so a spilled test run keeps its summary in
+  the preview tail. The spill marker also names `transform_result` when
+  transforms are on.
+
+- The OpenAI-compatible provider streams completions. `timeout_seconds` now
+  bounds the wait for the first token and the idle gap between tokens instead
+  of the whole generation, so a local model writing a long file at a few
+  tokens a second no longer times out at 120 s and gets the same reply
+  generated up to four times. A stall or a cut after the first token is
+  reported, never retried; an error the server reports mid-stream is
+  classified like an error body. A gateway that rejects `stream_options` is
+  asked again without it. The chunks are reassembled and read by the same
+  normalizer as a one-shot reply; `stream: false` on the models.yaml entry
+  keeps the one-shot request for a gateway that cannot stream.
+
+### Fixed
+
+- Cloud link redirects cannot send a link token outside the configured origin.
+- An empty `HIVELOOM_HOME` uses the default home; relative overrides resolve
+  absolutely, keeping settings and trust files out of the working directory.
+- macOS confinement hides shared temporary files and permits only the current
+  workspace and invocation scratch there, matching the documented boundary.
+- Memory-bound regression tests account for macOS reporting peak RSS in bytes.
+- Demo project dependencies now target 1.4.0; the README quickstart creates its
+  schema and input explicitly and checks the actual JSON contract.
+
+- The OpenAI-compatible provider retries an HTTP 200 whose body is JSON cut
+  off before its end, empty, or bytes that are not UTF-8 the way it retries a
+  dropped connection, instead of ending the run with a bare `JSONDecodeError`. A body
+  that is not JSON at all (a login page behind a wrong `base_url`) or JSON that
+  is not an object fails at once with a readable reason naming the start of
+  the body, instead of four attempts or an `AttributeError`.
+- A reply carrying tool calls whose reported completion count reached
+  `model.max_tokens` is normalized to `stop_reason: max_tokens` whatever the
+  server's `finish_reason`. vLLM reports `tool_calls` for a call it parsed even
+  when generation stopped at the cap, so the loop used to execute a
+  `file_write` whose `content` never arrived; it now refuses the call as
+  truncated.
+- `list_dir`, `glob` and `grep` builtin tools: read-only discovery inside the
+  harness working directory under the same private-path rules as `file_read`,
+  with dependency and build trees pruned and every result bounded. An executor
+  no longer needs an exact allowlisted shell argv to find a file.
+- `cloud` pull (linked mode) refuses to write a `.env*` (except the shipped
+  `.env.example`/`.env.template` templates) or `.hiveloom/**` path from the
+  packaged zip, reusing the same `is_sensitive_path` predicate packaging uses,
+  instead of trusting the server excluded them, so a buggy or malicious linked
+  server can no longer overwrite the local link config or secrets.
+
+- Eval resume accepts an explicit higher infrastructure retry ceiling after an
+  outage exhausts the previous budget. The SDK and CLI retain attempt history,
+  completed cells and result checkpoints; repeated requests for the same ceiling
+  do not grant additional attempts.
+- OpenAI-compatible tool calls retain a fixed diagnostic when malformed arguments
+  are normalized to an empty object. Dispatched calls expose it in the journal,
+  so evaluators can distinguish invalid JSON from a valid empty argument object
+  without storing the malformed payload or changing dispatch behavior.
+- Eval resume now preserves complete returned results, including artifacts added
+  by an SDK `execute_cell` callback after the trace was written. Atomic, redacted
+  result checkpoints let scoring resume without executing the agent again, even
+  when tracing is disabled; existing trace-only evals still resume.
+
+- Ctrl-C, `SIGTERM` or `SIGHUP` during `eval run` or `eval resume` no longer
+  spends an infrastructure attempt on the cell in flight or lets queued cells
+  start: the cell returns to `pending` with `error_phase: interrupted`, the
+  command prints the `eval resume` command and exits with status 130 at once.
+
+- Tool calls are checked against the tool's input schema before they run: a
+  missing required argument is a tool error, and so is an undeclared argument
+  when the schema closes the object (`additionalProperties: false`, now set on
+  every builtin and on code tools without `**kwargs`). A `file_write` cut off
+  at the output ceiling no longer writes an empty file and reports success,
+  and `offset`/`limit` passed to `file_read` are refused instead of silently
+  ignored. Remote MCP schemas keep their own policy.
+- `loop.on_tool_error: retry_once` repeats only a `ToolError` raised, or a
+  `ToolResult` returned, with `retryable=True` (`http_get` network errors, MCP
+  transport failures); `ToolResult.retryable` now defaults to False. Allowlist
+  refusals, missing files, bad arguments, unknown and inactive tools, errors a
+  tool or an MCP server reports and uncaught exceptions in a tool are surfaced
+  to the model at once instead of being retried.
+- `file_read` names a broken symlink and, on a directory, lists its first 20
+  entries instead of raising `IsADirectoryError`.
+- Spilling byte-identical content from the same tool twice in one run reuses
+  the existing handle.
+- `confinement.max_memory_mb` limits writable memory (RLIMIT_DATA) and no
+  longer address space (RLIMIT_AS): under the 2 GiB default, V8 could not
+  reserve the virtual range it needs for WebAssembly and vitest died with
+  "Cannot allocate Wasm memory". The number keeps its default but now bounds a
+  different quantity, so a harness that raised it for a runtime's virtual
+  reservations can go back to the default (memory committed up front, such as
+  a JVM's initial heap, still counts); shared memory is not counted, and macOS
+  enforces neither limit. On Linux, a `shell` result whose command failed with
+  an allocation error on stderr now names the setting and its value.
+
 ## [1.3.0] - 2026-10-04
 
 The research and real-demos release. Research programs let a director model
