@@ -23,20 +23,20 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "pydantic>=2.6",
-    "pyyaml>=6.0",
-    "typer>=0.27.0",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.4",
+    "typer>=0.29.3",
     "rich>=13.0",
-    "anthropic>=0.120.1",
-    "anyio>=4.0",
-    "httpx2>=2.9",
+    "anthropic>=2.17.0",
+    "anyio>=4.16.0",
+    "httpx2>=2.17.1",
     "mcp>=2.0.0",
     "python-dotenv>=1.0",
     "jsonschema>=4.0",
     "starlette>=1.0",
-    "uvicorn>=0.30",
+    "uvicorn>=0.55.0",
     "pyjwt[crypto]>=2.15.1",
-    "cryptography>=42.0",
+    "cryptography>=51.0.0",
 ]
 
 # Rendered as the sidebar links on the PyPI project page. Without these the
@@ -49,19 +49,19 @@ Changelog = "https://github.com/FrancescoMrn/hiveloom/blob/main/CHANGELOG.md"
 Issues = "https://github.com/FrancescoMrn/hiveloom/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
+dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.17.6"]
 
 # PEP 735 dependency group so bare `uv sync`/`uv run` (no `--extra dev`) puts
 # the developer tooling on the PATH the quality-bar commands spawn from.
 # Additive to the `dev` extra.
 [dependency-groups]
-dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
+dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.17.6"]
 
 [project.scripts]
 hiveloom = "hiveloom.cli:app"
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
