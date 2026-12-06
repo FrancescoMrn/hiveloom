@@ -74,6 +74,13 @@ Historical benchmark results are not fresh measurements of this release.
   (`reasoning: true` in the model registry) runs with `model.reasoning` left at
   `default` and `model.max_tokens` under 2048. `validate --json` and the dry-run
   output gain a `warnings` list.
+- `RunResult.failure_kind` names why a run ended as `error`
+  (`provider_unreachable`, `provider_error`, `context_overflow`, `policy`,
+  `tool_abort`, `unknown`), set from the exception's type rather than its
+  message; a delegated run adopts the peer's kind with its status. It rides the `run_finished` journal event, the `--json` run output,
+  the MCP run result and the eval cell record, so a runner can separate
+  infrastructure failures from the agent's own outcome. Provider failures are now typed
+  (`ProviderError`, `ProviderUnreachable`), both `RuntimeError` subclasses.
 
 ### Changed
 
@@ -99,11 +106,21 @@ Historical benchmark results are not fresh measurements of this release.
   the preview tail. The spill marker also names `transform_result` when
   transforms are on.
 
+- The OpenAI-compatible provider streams completions. `timeout_seconds` now
+  bounds the wait for the first token and the idle gap between tokens instead
+  of the whole generation, so a local model writing a long file at a few
+  tokens a second no longer times out at 120 s and gets the same reply
+  generated up to four times. A stall or a cut after the first token is
+  reported, never retried; an error the server reports mid-stream is
+  classified like an error body. A gateway that rejects `stream_options` is
+  asked again without it. The chunks are reassembled and read by the same
+  normalizer as a one-shot reply; `stream: false` on the models.yaml entry
+  keeps the one-shot request for a gateway that cannot stream.
 ### Fixed
 
 - The OpenAI-compatible provider retries an HTTP 200 whose body is JSON cut
-  off before its end or bytes that are not UTF-8 the way it retries a dropped
-  connection, instead of ending the run with a bare `JSONDecodeError`. A body
+  off before its end, empty, or bytes that are not UTF-8 the way it retries a
+  dropped connection, instead of ending the run with a bare `JSONDecodeError`. A body
   that is not JSON at all (a login page behind a wrong `base_url`) or JSON that
   is not an object fails at once with a readable reason naming the start of
   the body, instead of four attempts or an `AttributeError`.
