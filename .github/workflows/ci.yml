@@ -1,32 +1,55 @@
 name: CI
 
 on:
-  push:
-    branches: [main, develop, "release/**"]
+  # A branch push with an open PR already generates a PR update. Test that
+  # merge result once; use the manual trigger for a branch without a PR.
   pull_request:
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:
     name: Lint & consistency
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      test: ${{ steps.changes.outputs.test }}
+      build: ${{ steps.changes.outputs.build }}
+      workbench: ${{ steps.changes.outputs.workbench }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Select checks for this change
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_changes.py --all >> "$GITHUB_OUTPUT"
+          fi
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - name: Check lockfile is up to date
         run: uv lock --check
       - name: Install dev dependencies
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Ruff
         run: uv run ruff check .
+      - name: Verify CI change routing
+        run: uv run pytest tests/test_ci_changes.py
       - name: Check the version wiring still resolves
         # There is one version now, `hiveloom.__version__`, and hatchling reads
         # it from there. What can still break silently is the wiring: a static
@@ -56,7 +79,10 @@ jobs:
 
   test:
     name: Tests (Python ${{ matrix.python-version }})
+    needs: lint
+    if: needs.lint.outputs.test == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +94,7 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
       - name: Install dev dependencies
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Install a sandbox backend, if the runner can have one
         # Without bwrap the confinement tests marked `sandboxed` skip, and this
         # release's kernel-enforced isolation goes untested here. This step
@@ -77,37 +103,21 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
       # No ANTHROPIC_API_KEY on purpose: tests must pass offline with fake
       # providers (CONTRIBUTING.md contract).
+      # Keep compatibility on every supported version; instrument coverage
+      # once on 3.12 (the fastest coverage job in the release measurements).
       - name: Run tests with branch coverage
-        run: uv run pytest --cov --cov-report=term-missing
-
-  harnesses:
-    name: Validate example harnesses
-    runs-on: ubuntu-latest
-    # validate/run resolve code hooks, so both are trust-gated; with no TTY the
-    # prompt aborts (exit 4). These harnesses are this repo's own checkout, so
-    # the documented CI policy applies.
-    env:
-      HIVELOOM_TRUST: always
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-      - name: Install project
-        run: uv sync --extra dev
-      - name: Validate every demo and fixture harness
-        run: |
-          for harness in harnesses/*/ tests/fixtures/harnesses/*/; do
-            uv run hiveloom validate "$harness" --json
-          done
-      - name: Dry-run the example summarizer
-        run: >
-          uv run hiveloom run tests/fixtures/harnesses/example-summarizer
-          --input-file tests/fixtures/harnesses/example-summarizer/notes.txt --dry-run --json
+        if: matrix.python-version == '3.12'
+        run: uv run pytest --cov --cov-report=term:skip-covered --durations=10
+      - name: Run compatibility tests
+        if: matrix.python-version != '3.12'
+        run: uv run pytest --durations=10
 
   workbench:
     name: Workbench (frontend + distribution)
+    needs: lint
+    if: needs.lint.outputs.workbench == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # The workbench's Python side is already covered by tests/test_devtools_ui.py
     # in the `test` job. What exists nowhere else is the frontend and the
     # packaging around it: a TypeScript error, a failing UI test, or a wheel that
@@ -125,7 +135,7 @@ jobs:
           cache: npm
           cache-dependency-path: devtools/ui/package-lock.json
       - name: Install project
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Validate the bundled copilot harness
         # It ships inside the workbench wheel, so it is release material rather
         # than a test fixture, and has to stay loadable.
@@ -141,7 +151,10 @@ jobs:
 
   build:
     name: Build & install smoke test
+    needs: lint
+    if: needs.lint.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -177,6 +190,8 @@ jobs:
       - name: Drive the installed wheel through the demo harnesses end to end
         # Unit tests run the source tree; this runs the wheel a user installs,
         # offline, through validate/run/trace/signal/proposals/assess/evolve.
+        # This also validates/dry-runs every demo and fixture, replacing the
+        # separate harness-validation job that repeated that same work.
         run: python3 scripts/package_e2e.py --wheel "$(ls dist/*.whl)"
       - name: Ensure no secrets or traces leaked into the sdist
         run: |

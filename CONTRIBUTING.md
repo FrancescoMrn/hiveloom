@@ -82,9 +82,41 @@ scripts/build_workbench.sh            # compiles the frontend and packs the npm 
 scripts/build_workbench.sh --check    # also installs the tarball and checks UI + API
 ```
 
-CI runs that same script on every pull request (the `workbench` job), so a
+CI runs that same script when a pull request affects the workbench (the `workbench` job), so a
 TypeScript error or a wheel that ships no bundle fails the PR rather than the
 release.
+
+## Continuous integration
+
+CI runs once per pull-request update, against the proposed merge result.
+Branch pushes do not launch a second copy, and a newer update cancels older
+work for the same PR. A merge queue or **Actions → CI → Run workflow** runs
+all checks; use that manual option to validate a branch without a PR. Direct
+pushes to `main`, `develop`, or release branches do not run routine CI, so use
+the PR flow or explicitly request a manual run.
+
+The lint job always checks the lockfile, Python style, version wiring, and CI
+routing. It selects expensive jobs from the entire PR diff against its base, including
+deleted paths. A docs edit on an existing code PR still checks that PR's code. Unknown paths or an unreadable diff run all checks.
+
+| Changes in the PR | Additional checks |
+|---|---|
+| Runtime, dependency configuration, or CI workflows | Python 3.11–3.13 tests, distribution QA, workbench |
+| Tests or demo harnesses | Python tests and installed-wheel example QA |
+| Workbench frontend or npm dependencies | Workbench typecheck, frontend tests, bundle and launcher smoke |
+| Workbench Python API or copilot code | Python tests and workbench |
+| Repository guides, skills, README, or docs | Distribution build, packaged guidance and installed-wheel QA |
+| Changelog, contribution policy, or other listed repository metadata | Lint and CI-routing checks |
+
+All supported Python versions still run the full suite when applicable.
+Only Python 3.12 collects branch coverage, enforcing the existing 85% minimum;
+the other versions check compatibility without coverage instrumentation.
+The installed-wheel QA already validates and dry-runs every demo and fixture,
+so there is no separate duplicate harness-validation job. Jobs have timeouts
+and test runs report the slowest cases to help diagnose future delays.
+
+Release-tag workflows keep their independent verification before building or
+publishing. The weekly dependency audit remains separate from routine PR CI.
 
 ## Pull requests
 

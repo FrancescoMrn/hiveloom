@@ -86,6 +86,10 @@ Historical benchmark results are not fresh measurements of this release.
 
 ### Changed
 
+- Routine CI runs once per PR update, cancels superseded runs, and selects
+  expensive jobs from changed paths. The supported Python matrix remains;
+  coverage is collected once, and installed-wheel QA subsumes the duplicate
+  harness-validation job. Manual and merge-queue checks run the full set.
 - Compaction's summarization calls no longer spend `loop.max_turns`: `turns`
   counts act turns only, and `RunResult.compaction_calls` (also on the
   `run_finished` event and the CLI JSON) reports the compaction calls. A run

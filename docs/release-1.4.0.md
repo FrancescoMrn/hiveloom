@@ -50,15 +50,21 @@ convert Darwin bytes and Linux KiB consistently.
 
 GitHub CI for implementation commit `7d10b6d`:
 [run 47691987613](https://github.com/FrancescoMrn/hiveloom/actions/runs/47691987613).
-Lint, example validation, distribution smoke, workbench, and Linux Python 3.12
-passed at handoff; check the remaining Linux Python 3.11/3.13 jobs before merge.
-The final follow-up commit changes only this readiness record.
+All seven baseline jobs passed, including Linux Python 3.11–3.13, packaging,
+examples, and workbench. The Python 3.12 job recorded 2,071 passing tests and
+88.32% coverage. Follow-up CI optimization adds 21 routing checks and keeps
+the supported-version matrix, with coverage instrumentation on 3.12 only.
 
 Local validation uses fake providers and isolated state. Live provider QA and
 mutable web benchmarks were not rerun: no provider credentials are configured.
 Historical benchmark numbers remain identified as prior evidence.
 Linux sandbox behavior is covered by the GitHub CI matrix with bubblewrap;
-local runs are on macOS. CI runs on release and develop pushes as well as PRs.
+local runs are on macOS. Routine CI now runs once per PR update, with old
+updates canceled; direct branch pushes do not duplicate it. Changed paths
+select runtime, distribution, and workbench jobs. Unknown paths and diff errors
+run all checks; manual and merge-queue runs also select all checks. The
+installed-wheel job subsumes separate example validation. See CONTRIBUTING.md
+for the policy, including manual checks for branches without a PR.
 
 ## Remote branch and PR disposition
 
