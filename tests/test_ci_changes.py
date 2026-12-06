@@ -23,6 +23,7 @@ spec.loader.exec_module(ci)
         (["src/hiveloom/runner.py"], {"test", "build", "workbench"}),
         (["pyproject.toml"], {"test", "build", "workbench"}),
         (["uv.lock"], {"test", "build", "workbench"}),
+        ([".gitignore"], {"test", "build", "workbench"}),
         ([".github/workflows/ci.yml"], {"test", "build", "workbench"}),
         (["scripts/ci_changes.py"], {"test", "build", "workbench"}),
         (["devtools/ui/src/App.tsx"], {"workbench"}),

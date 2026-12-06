@@ -14,7 +14,8 @@ def select_jobs(paths: Iterable[str]) -> dict[str, bool]:
     selected = dict.fromkeys(JOBS, False)
     for path in paths:
         if path.startswith(("src/", ".github/workflows/")) or path in {
-            "pyproject.toml", "uv.lock", "scripts/ci_changes.py", "tests/test_ci_changes.py",
+            "pyproject.toml", "uv.lock", ".gitignore",
+            "scripts/ci_changes.py", "tests/test_ci_changes.py",
         }:
             return dict.fromkeys(JOBS, True)
         if path.startswith("devtools/ui/"):
@@ -33,7 +34,7 @@ def select_jobs(paths: Iterable[str]) -> dict[str, bool]:
             selected["build"] = True  # The wheel/sdist carry these guides/assets.
         elif path in {
             "CHANGELOG.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md",
-            ".gitignore", ".github/dependabot.yml",
+            ".github/dependabot.yml",
         }:
             continue  # Lint and the planner checks still run.
         else:

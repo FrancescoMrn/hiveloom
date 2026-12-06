@@ -52,7 +52,7 @@ GitHub CI for implementation commit `7d10b6d`:
 [run 47691987613](https://github.com/FrancescoMrn/hiveloom/actions/runs/47691987613).
 All seven baseline jobs passed, including Linux Python 3.11–3.13, packaging,
 examples, and workbench. The Python 3.12 job recorded 2,071 passing tests and
-88.32% coverage. Follow-up CI optimization adds 21 routing checks and keeps
+88.32% coverage. Follow-up CI optimization adds 22 routing checks and keeps
 the supported-version matrix, with coverage instrumentation on 3.12 only.
 
 Local validation uses fake providers and isolated state. Live provider QA and
