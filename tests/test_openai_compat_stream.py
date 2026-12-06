@@ -417,3 +417,32 @@ providers:
     )
     assert ext.build_provider("gateway")._stream is False
     assert ext.build_provider("lab")._stream is True
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_stream_setting_preserves_reasoning_controls_and_accounting(monkeypatch, stream):
+    usage = {"prompt_tokens": 20, "completion_tokens": 12,
+             "completion_tokens_details": {"reasoning_tokens": 10}}
+    if stream:
+        response = _Stream(_sse(
+            _chunk({"reasoning_content": "think"}),
+            _chunk({"content": "ok"}, finish="stop"),
+            {"choices": [], "usage": usage},
+        ))
+    else:
+        response = _Stream([json.dumps({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": usage,
+        }).encode()])
+    requests = []
+    _serve(monkeypatch, response, requests=requests)
+    provider = OpenAICompatProvider(
+        "http://localhost:9", reasoning_style="openrouter", stream=stream
+    )
+    result = _complete(provider, reasoning="low")
+    assert requests[0]["reasoning"] == {"effort": "low"}
+    assert bool(requests[0].get("stream")) is stream
+    assert result.text == "ok"
+    assert result.reasoning_sent == {"reasoning": {"effort": "low"}}
+    assert result.usage.reasoning_tokens == 10
+    assert result.usage.output_tokens == 12

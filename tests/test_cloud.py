@@ -457,3 +457,20 @@ def test_run_sync_flag_requires_a_linked_dir(tmp_path):
     )
     assert result.exit_code == 4
     assert "not linked" in result.output
+
+
+@pytest.mark.parametrize("scheme,port", [("http", 80), ("https", 443)])
+def test_origin_pinning_distinguishes_explicit_port_zero(scheme, port):
+    from urllib import request as urlrequest
+
+    handler = cloud._OriginPinningRedirectHandler(f"{scheme}://cloud.test")
+    request = urlrequest.Request(f"{scheme}://cloud.test/api/link/status")
+    response = io.BytesIO()
+    with pytest.raises(cloud.CloudError, match="refusing to follow a redirect"):
+        handler.redirect_request(
+            request, response, 302, "Found", {}, f"{scheme}://cloud.test:0/api/link/status"
+        )
+    assert response.closed
+    assert cloud._origin(f"{scheme}://cloud.test:{port}") == cloud._origin(
+        f"{scheme}://cloud.test"
+    )

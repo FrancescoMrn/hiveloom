@@ -608,9 +608,10 @@ enforced), so the trace says why vitest or a JVM died.
 
 Where the platform has a sandbox — `bwrap` (bubblewrap) on Linux,
 `sandbox-exec` on macOS — it also gets **kernel-enforced isolation**: the
-filesystem readable but writable only inside the harness directory, a private
-`/tmp` (another process's scratch files are not part of the machine a command
-gets to see), no network at all unless `network: true`, and — unless
+filesystem readable but writable only inside the harness directory and private
+scratch. Linux mounts a private `/tmp`; macOS denies access to shared temporary
+trees except for this invocation's scratch and workspace. Another process's
+temporary files remain inaccessible. There is no network unless `network: true`, and — unless
 `hide_home: false` — no access to the user's home directory, where SSH keys,
 cloud credentials, shell history and the Hive itself live.
 

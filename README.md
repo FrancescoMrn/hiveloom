@@ -225,53 +225,49 @@ uv sync --extra dev
 
 ```bash
 # Explore the contract without an API call
-hiveloom schema --annotated
-hiveloom catalog tools
+hiveloom schema --json
+hiveloom catalog tools --json
+hiveloom catalog validators --json
 
 # Construct a harness; every mutation validates and rolls back on error
 hiveloom init ./summarizer --name summarizer \
-  --task "Summarize a text file into JSON."
-printf '%s\n' "The quick brown fox jumps over the lazy dog." \
+  --task 'Summarize supplied text. Return only JSON with a nonempty "summary" string.' --json
+mkdir -p ./summarizer/schemas
+cat > ./summarizer/schemas/output.json <<'JSON'
+{"type":"object","properties":{"summary":{"type":"string","minLength":1}},"required":["summary"],"additionalProperties":false}
+JSON
+hiveloom add validator --builtin output_schema \
+  --schema-file schemas/output.json --dir ./summarizer --json
+hiveloom set loop.require_verification true --dir ./summarizer --json
+printf '%s\n' "The library added evening hours after residents requested them." \
   > ./summarizer/notes.txt
-hiveloom add tool --builtin file_read --dir ./summarizer
-hiveloom add validator --builtin regex_match --pattern '"summary"' \
-  --dir ./summarizer
 hiveloom validate ./summarizer --json
 
 # Assemble the first call without contacting the model
-hiveloom run ./summarizer --input-file notes.txt --dry-run --json
-
-# Enforced phases can narrow tools and require successful calls
-hiveloom set loop.steps '[{"id":"read","instruction":"Read notes.","tools":["file_read"],"require_tool_calls":["file_read"]},{"id":"answer","instruction":"Write the summary.","tools":[]}]' --dir ./summarizer
-hiveloom set loop.policy sequential_steps --dir ./summarizer
+hiveloom run ./summarizer --input-file ./summarizer/notes.txt --dry-run --json
 
 # Run for real (the default provider uses Anthropic)
 export ANTHROPIC_API_KEY=sk-...
-hiveloom run ./summarizer --input-file notes.txt --json
+hiveloom run ./summarizer --input-file ./summarizer/notes.txt --json
 
-# …or any other lab. `hiveloom models` lists every provider and its key
-# variable; OpenAI, Gemini, Mistral, DeepSeek, xAI, Groq, OpenRouter,
-# Together, Fireworks, Ollama, and vLLM are builtin.
-hiveloom models
-hiveloom set model openai/gpt-4.1-mini --dir ./summarizer
-
-# A run-only override leaves harness.yaml unchanged, useful for eval matrices
-hiveloom run ./summarizer --input-file notes.txt \
-  --provider openai --model gpt-4.1-mini --run-id eval-case-01 --json
-
-# Inspect evidence and propose a gated improvement after failures
-hiveloom stats ./summarizer --include-friction --json
-hiveloom friction list ./summarizer --recovered true --json
-hiveloom metrics record ./summarizer --run-id eval-case-01 \
-  --name recall_at_5 --value 0.4 --direction maximize \
-  --unit ratio --source matching_eval_v1 --json
-hiveloom metrics list ./summarizer --name recall_at_5 --json
-hiveloom eval run eval.yaml --provider openai --model gpt-4.1-mini \
-  --repetitions 3 --concurrency 2 --json
-hiveloom signal ./summarizer --json      # free: where failures concentrate
+# Inspect evidence and draft a change for review
+hiveloom stats ./summarizer --include-friction --friction-by-component --json
+hiveloom signal ./summarizer --json
 hiveloom evolve ./summarizer --propose --json
-hiveloom assess ./summarizer --json      # free: did each change do what it predicted?
+hiveloom proposals list ./summarizer --json
+hiveloom assess ./summarizer --json
 ```
+
+This schema checks the output's shape, not the summary's factual accuracy.
+Add checks for the properties your task needs. For enforced tool phases, ranked
+metrics, and measured evolution against an actual eval, follow
+[`ranked-retrieval`](harnesses/ranked-retrieval). It includes `eval.yaml` and a
+research charter; the summarizer above does not yet have either.
+
+To choose another lab, inspect `hiveloom models --json` and set the provider
+and model together with `hiveloom set model provider/model-id --dir ./summarizer
+--json`. Local providers need a running server; hosted providers usually need
+credentials.
 
 Prefer model-driven construction?
 

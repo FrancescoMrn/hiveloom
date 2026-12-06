@@ -2,15 +2,15 @@
 
 > **Proves:** an allowlisted shell command can produce far more than the
 > context holds and the harness still answers from its last line — the result
-> spilled whole and read back by handle, the command confined so it can reach
-> nothing but the log.
+> spilled whole and read back by handle, the command confined with
+> runtime-private state hidden.
 
-Live: needs an API key. The demo for the containment release. One shell command produces 77 KB of
+Updated for hiveloom 1.4.0. Hosted providers need an API key. A command produces 77 KB of
 output, and the harness has to answer three questions about it — including one
 whose answer is in the last line — without ever holding the log in context and
-without the command being able to reach anything but the log.
+with declared argv, no network, and runtime-private state hidden.
 
-Three 1.1.0 mechanisms do the work:
+Three mechanisms do the work:
 
 - **`confinement`** decides what `cat` and `grep` may do once they run, which
   is a different question from the allowlist deciding *which* commands run.
@@ -26,9 +26,9 @@ Three 1.1.0 mechanisms do the work:
 ```bash
 uv sync                       # install the pinned runtime
 cp .env.example .env          # add ANTHROPIC_API_KEY
-hiveloom validate .
-hiveloom confinement .        # what THIS machine will actually enforce
-hiveloom run . --input-text "Investigate data/service.log and report the three facts."
+hiveloom validate . --json
+hiveloom confinement . --json # what THIS machine will actually enforce
+hiveloom run . --input-text "Investigate data/service.log and report the three facts." --json
 ```
 
 Expected output, verified against `schemas/output.json`:
@@ -40,7 +40,7 @@ Expected output, verified against `schemas/output.json`:
 ## What to look for
 
 ```bash
-hiveloom trace <run_id>
+hiveloom trace <run_id> --json
 ```
 
 - `run_started` records the confinement backend that ran (`bwrap` on Linux,
@@ -89,5 +89,5 @@ Do not hand-edit `harness.yaml`. Make changes through the CLI, which validates
 every mutation and rolls back on error — including the shell allowlist:
 
 ```bash
-hiveloom add tool --builtin shell --param 'commands=["wc -l data/service.log"]' --dir .
+hiveloom add tool --builtin shell --param 'commands=["wc -l data/service.log"]' --dir . --json
 ```

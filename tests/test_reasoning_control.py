@@ -81,6 +81,10 @@ class _Response:
     def read(self):
         return json.dumps(self._body).encode()
 
+    def __iter__(self):
+        # A real HTTPResponse is iterable even when a gateway ignores stream.
+        yield self.read()
+
 
 def _complete(monkeypatch, *, style="openai", body=None, **config) -> tuple[dict, ModelResponse]:
     sent: dict[str, Any] = {}

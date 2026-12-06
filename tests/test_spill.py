@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -615,7 +616,8 @@ def test_search_does_not_load_the_object_into_memory(tmp_path: Path):
     assert "1 match(es)" in store.search(record.handle, "FOUND")
     after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # Peak RSS may not fall, but searching an 8 MB object must not add 8 MB.
-    assert after - before < 4 * 1024  # KiB on Linux
+    rss_bytes = (after - before) * (1 if sys.platform == "darwin" else 1024)
+    assert rss_bytes < 4 * 1024 * 1024
 
 
 def test_a_query_matching_everything_stops_counting(tmp_path: Path):

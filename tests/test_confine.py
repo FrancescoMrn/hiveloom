@@ -113,7 +113,8 @@ def test_a_gigabyte_of_output_costs_neither_memory_nor_disk(tmp_path: Path):
     assert result.discarded_bytes > 999_000_000
     assert len(result.stdout.encode()) <= 2100
     # The excess is drained and dropped, never buffered or spooled to a file.
-    assert after - before < 32 * 1024  # KiB on Linux
+    rss_bytes = (after - before) * (1 if platform.system() == "Darwin" else 1024)
+    assert rss_bytes < 32 * 1024 * 1024
 
 
 def test_stdin_is_closed_so_a_command_cannot_wait_on_input(tmp_path: Path):
@@ -407,6 +408,24 @@ def test_the_sandboxs_tmp_is_private(tmp_path: Path):
         )
         assert "BLOCKED" in result.output
         assert "someone else" not in result.output
+    finally:
+        leftover.unlink()
+
+
+@sandboxed
+def test_other_processes_temporary_files_cannot_be_read_or_overwritten(tmp_path: Path):
+    leftover = tmp_path.parent / f"{tmp_path.name}-peer-scratch"
+    leftover.write_text("peer scratch")
+    try:
+        result = run_confined(
+            ["/bin/sh", "-c", f'cat "{leftover}"; echo changed > "{leftover}"; '
+             'echo own > "$TMPDIR/own"; cat "$TMPDIR/own"'],
+            cwd=tmp_path,
+            config=ConfinementConfig(),
+        )
+        assert "peer scratch" not in result.stdout
+        assert leftover.read_text() == "peer scratch"
+        assert "own" in result.stdout
     finally:
         leftover.unlink()
 

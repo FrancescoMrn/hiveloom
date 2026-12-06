@@ -103,6 +103,11 @@ never be published under a version the runtime disagrees with. Record notable ch
 `[Unreleased]` heading as part of the same pull request. Build release
 artifacts with `uv build` and validate a harness package before publishing.
 
+The current [1.4.0 readiness record](docs/release-1.4.0.md) lists validation,
+branch dispositions, and the remaining publication steps. Preparing a release
+branch does not tag or publish it. The operator merges to `develop` and then
+`main`, sets the actual changelog release date, and creates the matching tag.
+
 Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 Security-sensitive issues should follow [SECURITY.md](SECURITY.md), not be

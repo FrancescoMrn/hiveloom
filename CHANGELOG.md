@@ -77,9 +77,11 @@ Historical benchmark results are not fresh measurements of this release.
 - `RunResult.failure_kind` names why a run ended as `error`
   (`provider_unreachable`, `provider_error`, `context_overflow`, `policy`,
   `tool_abort`, `unknown`), set from the exception's type rather than its
-  message; a delegated run adopts the peer's kind with its status. It rides the `run_finished` journal event, the `--json` run output,
+  message; a delegated run adopts the peer's kind with its status. It rides the
+  `run_finished` journal event, the `--json` run output,
   the MCP run result and the eval cell record, so a runner can separate
-  infrastructure failures from the agent's own outcome. Provider failures are now typed
+  infrastructure failures from the agent's own outcome. Provider failures are
+  now typed
   (`ProviderError`, `ProviderUnreachable`), both `RuntimeError` subclasses.
 
 ### Changed
@@ -116,7 +118,17 @@ Historical benchmark results are not fresh measurements of this release.
   asked again without it. The chunks are reassembled and read by the same
   normalizer as a one-shot reply; `stream: false` on the models.yaml entry
   keeps the one-shot request for a gateway that cannot stream.
+
 ### Fixed
+
+- Cloud link redirects cannot send a link token outside the configured origin.
+- An empty `HIVELOOM_HOME` uses the default home; relative overrides resolve
+  absolutely, keeping settings and trust files out of the working directory.
+- macOS confinement hides shared temporary files and permits only the current
+  workspace and invocation scratch there, matching the documented boundary.
+- Memory-bound regression tests account for macOS reporting peak RSS in bytes.
+- Demo project dependencies now target 1.4.0; the README quickstart creates its
+  schema and input explicitly and checks the actual JSON contract.
 
 - The OpenAI-compatible provider retries an HTTP 200 whose body is JSON cut
   off before its end, empty, or bytes that are not UTF-8 the way it retries a

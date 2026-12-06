@@ -28,6 +28,13 @@ This is the compact all-in-one skill. Focused per-stage skills (build / run /
 evolve / extend / ship) live in [`skills/`](skills/README.md), and
 [`AGENTS.md`](AGENTS.md) is the agent entry point for the whole repo.
 
+A problem need not arrive with a finished workflow. Build an initial harness
+from the goal and sample requests, then make acceptance criteria explicit with
+an eval or a concepts-mode research contract. The director explores candidates
+using each round's evidence; the engine measures, confirms, and queues a
+proposal. Concepts contracts require approval before experiments. Improvement
+is measured, and a program may reject every change or stop at a ceiling.
+
 ## When to use it
 
 - **Repetitive + verifiable task** → generate a harness instead of doing the

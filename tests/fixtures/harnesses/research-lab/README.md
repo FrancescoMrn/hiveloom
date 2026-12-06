@@ -47,12 +47,12 @@ watch a model do the same job.
 ## Run it
 
 ```bash
-hiveloom validate .
+hiveloom validate . --json
 hiveloom research init . --name quotes --charter research.yaml --approve --json
-hiveloom research run . --name quotes          # or: step, one unit at a time
-hiveloom research report . --name quotes
+hiveloom research run . --name quotes --json # or: step, one unit at a time
+hiveloom research report . --name quotes --json
 hiveloom proposals list . --json
-hiveloom proposals apply . <proposal_id> --yes
+hiveloom proposals apply . <proposal_id> --yes --json
 hiveloom run . --input-text "Quote shipping for a 2500 g parcel to zone 2 for customer C-100." --json
 ```
 
@@ -79,14 +79,14 @@ provides the director's framing, the examiner and two judges.
 
 ```bash
 hiveloom research init . --name concepts --charter research-concepts.yaml --approve --json
-hiveloom research run . --name concepts          # frames, then waits for you
-hiveloom research contract . --name concepts     # two criteria, six sample cases
-hiveloom research approve . --name concepts
-hiveloom research run . --name concepts --until unit   # the examiner's sealed cases
-hiveloom research run . --name concepts --until unit   # baseline; it asks for labels
-hiveloom research questions . --name concepts
-hiveloom research answer <question_id> fail --dir . --name concepts   # one per question
-hiveloom research run . --name concepts
+hiveloom research run . --name concepts --json # frames, then waits for you
+hiveloom research contract . --name concepts --json # two criteria, six sample cases
+hiveloom research approve . --name concepts --json
+hiveloom research run . --name concepts --until unit --json # the examiner's sealed cases
+hiveloom research run . --name concepts --until unit --json # baseline; it asks for labels
+hiveloom research questions . --name concepts --json
+hiveloom research answer <question_id> fail --dir . --name concepts --json # one per question
+hiveloom research run . --name concepts --json
 ```
 
 | step | evidence |

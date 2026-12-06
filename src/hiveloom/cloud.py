@@ -98,7 +98,8 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     """(scheme, host, port) with the scheme's default port filled in."""
     split = urlsplit(url)
     scheme = split.scheme.lower()
-    return scheme, (split.hostname or "").lower(), split.port or _DEFAULT_PORTS.get(scheme)
+    port = split.port if split.port is not None else _DEFAULT_PORTS.get(scheme)
+    return scheme, (split.hostname or "").lower(), port
 
 
 class _OriginPinningRedirectHandler(urlrequest.HTTPRedirectHandler):
