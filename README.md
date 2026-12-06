@@ -29,7 +29,7 @@ at this sample size, and one is slightly worse. Which is the point:
 [the evidence is measured per task and model](#measured-performance), not
 assumed.
 
-> **Release candidate:** `1.4.0` (package publication pending). The spec, CLI, Python SDK, runtime, journal/Hive
+> **Status:** `1.4.0`. The spec, CLI, Python SDK, runtime, journal/Hive
 > memory, generation, gated evolution, packaging, MCP integration, and HTTP
 > serving surfaces are implemented, along with playbooks, structured artifacts,
 > run control, delegation between harnesses, run-scoped notes and durable
