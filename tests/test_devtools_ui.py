@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -2027,7 +2028,7 @@ RESEARCH_LAB = REPO_ROOT / "tests" / "fixtures" / "harnesses" / "research-lab"
 
 
 @pytest.fixture
-def research_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, Path]:
+def research_client(tmp_path: Path, monkeypatch) -> Iterator[tuple[TestClient, Path]]:
     import shutil
 
     from hiveloom import trust
@@ -2040,7 +2041,23 @@ def research_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, Path]:
     monkeypatch.setenv("HIVELOOM_UI_DB", str(tmp_path / "workbench.db"))
     monkeypatch.delenv("HIVELOOM_TRUST", raising=False)
     trust.record_trust(lab)
-    return TestClient(ui.build_app([str(lab)])), lab
+    client = TestClient(ui.build_app([str(lab)]))
+    try:
+        yield client, lab
+    finally:
+        from hiveloom.research import service as research
+
+        try:
+            # Stop requests are asynchronous. Finish workers while this test's
+            # environment and extension registry are still in place, including
+            # when an assertion fails before its normal shutdown path.
+            running = [row["name"] for row in research.programs(lab) if row["running"]]
+            for name in running:
+                research.stop(lab, name, "test fixture cleanup")
+            for name in running:
+                _wait_idle(client, name)
+        finally:
+            client.close()
 
 
 def _wait_idle(client: TestClient, name: str, timeout: float = 120.0) -> dict:
@@ -2222,6 +2239,8 @@ def test_the_copilot_starts_follows_and_relays_research(research_client) -> None
                                               answer="fail", run_context=context)
     assert question["id"] in answered.content
     tools.stop_research(program="concepts", run_context=context)
+    stopped = _wait_idle(_client, "concepts")
+    assert stopped["job"]["error"] is None, stopped["job"]
 
 
 def test_the_copilot_starts_on_the_model_the_person_picked(client: TestClient, monkeypatch):

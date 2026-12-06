@@ -18,10 +18,11 @@ and output drained through bounded head/tail collectors so a runaway writer
 cannot exhaust the parent's memory or disk.
 
 **A kernel sandbox where the platform has one.** ``bwrap`` (bubblewrap) on
-Linux and ``sandbox-exec`` on macOS both give the same shape: the filesystem
-readable but read-only except the harness directory and a private ``/tmp``, and
-— unless ``network: true`` — no network at all. Availability is probed once and
-cached, because the answer cannot change within a run.
+Linux and ``sandbox-exec`` on macOS restrict the filesystem to read-only
+except the harness directory and private scratch. Linux mounts a private
+``/tmp``; macOS denies shared temporary trees and permits the scratch and
+workspace within them. Both deny network unless ``network: true``. Availability
+is probed once and cached, because the answer cannot change within a run.
 
 ``confinement.mode`` makes the OS layer optional: ``auto`` (default) uses a
 backend when one is available and otherwise runs with the baseline alone,
@@ -445,13 +446,21 @@ def _sandbox_profile(
     # under /var/folders/…, which no fixed /tmp rule would cover.
     scratch_rule = f"(subpath {_sb_literal(str(scratch.resolve()))})"
     cwd_rule = f"(subpath {_sb_literal(str(cwd))})"
-    writable = [cwd_rule, scratch_rule, '(subpath "/private/tmp")',
-                '(subpath "/private/var/tmp")']
+    writable = [cwd_rule, scratch_rule]
     lines = [
         "(version 1)",
         "(allow default)",
         "(deny file-write*)",
     ]
+    # Seatbelt cannot mount a private /tmp. Deny shared temporary trees,
+    # including macOS's per-user TMPDIR, and carve back only this invocation's
+    # scratch and workspace. Otherwise other processes' scratch stays readable
+    # and writable despite advertising a private temporary directory.
+    temporary_roots = {Path("/tmp").resolve(), Path("/var/tmp").resolve(),
+                       Path(tempfile.gettempdir()).resolve()}
+    for temporary_root in sorted(temporary_roots):
+        lines.append(f"(deny file-read* file-write* (subpath {_sb_literal(str(temporary_root))}))")
+    lines.append(f"(allow file-read* {cwd_rule} {scratch_rule})")
     home = _real_home() if config.hide_home else None
     if home is not None and cwd != home:
         # Seatbelt has no tmpfs, so the equivalent is a read denial with the
@@ -467,7 +476,7 @@ def _sandbox_profile(
     if config.writable:
         lines.append(f"(allow file-write* {' '.join(writable)})")
     else:
-        lines.append(f"(allow file-write* {scratch_rule} (subpath \"/private/tmp\"))")
+        lines.append(f"(allow file-write* {scratch_rule})")
     lines.append('(allow file-write-data (literal "/dev/null") (literal "/dev/stdout")'
                  ' (literal "/dev/stderr"))')
     if not config.network:

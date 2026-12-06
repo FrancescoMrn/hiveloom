@@ -56,7 +56,7 @@ jobs:
           HIVELOOM_TRUST: always
         run: |
           for harness in harnesses/*/; do
-            uv run hiveloom validate "$harness"
+            uv run hiveloom validate "$harness" --json
           done
 
   build:

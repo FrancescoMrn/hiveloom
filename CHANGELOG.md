@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - unreleased
+
+The evidence-driven iteration release: start from a problem, make acceptance
+criteria explicit, and explore candidate solutions through bounded experiments.
+Reasoning controls, clearer tool failures, durable eval checkpoints, and
+reviewed playbook prose edits make those iterations easier to run and inspect.
+Historical benchmark results are not fresh measurements of this release.
+
 ### Added
 
+- Evolution can now rewrite Markdown files already declared as playbook
+  prompts through a separate `prose_changes` channel with its own approval:
+  `proposals apply --approve-prose` (and `approve_prose` over HTTP and in the
+  Workbench), distinct from `--approve-code` for validator/hook source.
+  Undeclared files are rejected by the gate, and queued prompt edits stored in
+  `code_changes` are reclassified there, so a prose approver can never apply
+  executable code (and a code approver never applies prose).
 - The `run` and HTTP `/run` result payloads now carry a top-level `cost_source`
   (`billed` / `estimated` / `mixed` / `none`), so a user can tell at a glance
   whether a run's `cost_usd` was charged by a real provider or only estimated
@@ -41,8 +56,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   flagged instead of being silently dropped from `effective_models`, which is
   unchanged. Pending and infrastructure-error cells are not flagged. A manifest
   whose cells reported `call_models` cannot be resumed by an older release.
+- **`model.reasoning`: one setting for how much the model thinks.** `none`,
+  `minimal`, `low`, `medium` or `high` is mapped to the field each host reads
+  (OpenAI `reasoning_effort`, OpenRouter's `reasoning` object, vLLM-style
+  `reasoning_effort` plus `chat_template_kwargs.enable_thinking`, Claude's
+  adaptive thinking and effort). Providers declare a `reasoning_style` in
+  `models.yaml` or `register_provider`; a host with no control rejects a level
+  instead of ignoring it, and an explicit `model.params` key still wins. The
+  default, `default`, sends nothing, so existing harnesses run unchanged.
+- **Reasoning is visible in the run record.** `usage.reasoning_tokens` (already
+  part of `output_tokens`, cost unchanged), and per provider call `stop_reason`,
+  `output_empty` and `reasoning_sent`.
+- **An empty turn cut off at `model.max_tokens` is named.** The run ends
+  `truncated` with a reason that says the budget was spent with no answer, and
+  how many reasoning tokens it went on.
+- **`validate` and `run --dry-run` warn** when a model known to reason
+  (`reasoning: true` in the model registry) runs with `model.reasoning` left at
+  `default` and `model.max_tokens` under 2048. `validate --json` and the dry-run
+  output gain a `warnings` list.
+- `RunResult.failure_kind` names why a run ended as `error`
+  (`provider_unreachable`, `provider_error`, `context_overflow`, `policy`,
+  `tool_abort`, `unknown`), set from the exception's type rather than its
+  message; a delegated run adopts the peer's kind with its status. It rides the
+  `run_finished` journal event, the `--json` run output,
+  the MCP run result and the eval cell record, so a runner can separate
+  infrastructure failures from the agent's own outcome. Provider failures are
+  now typed
+  (`ProviderError`, `ProviderUnreachable`), both `RuntimeError` subclasses.
+
 ### Changed
 
+- Routine CI runs once per PR update, cancels superseded runs, and selects
+  expensive jobs from changed paths. The supported Python matrix remains;
+  coverage is collected once, and installed-wheel QA subsumes the duplicate
+  harness-validation job. Manual and merge-queue checks run the full set.
 - Compaction's summarization calls no longer spend `loop.max_turns`: `turns`
   counts act turns only, and `RunResult.compaction_calls` (also on the
   `run_finished` event and the CLI JSON) reports the compaction calls. A run
@@ -54,7 +101,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run whose `context.max_input_tokens` is still the schema default while the
   model declares a larger `context_window` emits a `context_budget_default`
   event and a warning on `RunResult.warnings` and the CLI.
-### Changed
 
 - The `shell` tool's description carries the allowlist, a refusal names the
   allowed forms of the command the model tried (and that pipes are never
@@ -65,11 +111,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `[stderr]`/`[stdout]` labels so a spilled test run keeps its summary in
   the preview tail. The spill marker also names `transform_result` when
   transforms are on.
+
+- The OpenAI-compatible provider streams completions. `timeout_seconds` now
+  bounds the wait for the first token and the idle gap between tokens instead
+  of the whole generation, so a local model writing a long file at a few
+  tokens a second no longer times out at 120 s and gets the same reply
+  generated up to four times. A stall or a cut after the first token is
+  reported, never retried; an error the server reports mid-stream is
+  classified like an error body. A gateway that rejects `stream_options` is
+  asked again without it. The chunks are reassembled and read by the same
+  normalizer as a one-shot reply; `stream: false` on the models.yaml entry
+  keeps the one-shot request for a gateway that cannot stream.
+
 ### Fixed
 
+- Cloud link redirects cannot send a link token outside the configured origin.
+- An empty `HIVELOOM_HOME` uses the default home; relative overrides resolve
+  absolutely, keeping settings and trust files out of the working directory.
+- macOS confinement hides shared temporary files and permits only the current
+  workspace and invocation scratch there, matching the documented boundary.
+- Memory-bound regression tests account for macOS reporting peak RSS in bytes.
+- Demo project dependencies now target 1.4.0; the README quickstart creates its
+  schema and input explicitly and checks the actual JSON contract.
+
 - The OpenAI-compatible provider retries an HTTP 200 whose body is JSON cut
-  off before its end or bytes that are not UTF-8 the way it retries a dropped
-  connection, instead of ending the run with a bare `JSONDecodeError`. A body
+  off before its end, empty, or bytes that are not UTF-8 the way it retries a
+  dropped connection, instead of ending the run with a bare `JSONDecodeError`. A body
   that is not JSON at all (a login page behind a wrong `base_url`) or JSON that
   is not an object fails at once with a readable reason naming the start of
   the body, instead of four attempts or an `AttributeError`.
@@ -88,7 +155,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packaged zip, reusing the same `is_sensitive_path` predicate packaging uses,
   instead of trusting the server excluded them, so a buggy or malicious linked
   server can no longer overwrite the local link config or secrets.
-### Fixed
 
 - Eval resume accepts an explicit higher infrastructure retry ceiling after an
   outage exhausts the previous budget. The SDK and CLI retain attempt history,
@@ -102,13 +168,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by an SDK `execute_cell` callback after the trace was written. Atomic, redacted
   result checkpoints let scoring resume without executing the agent again, even
   when tracing is disabled; existing trace-only evals still resume.
-### Fixed
 
 - Ctrl-C, `SIGTERM` or `SIGHUP` during `eval run` or `eval resume` no longer
   spends an infrastructure attempt on the cell in flight or lets queued cells
   start: the cell returns to `pending` with `error_phase: interrupted`, the
   command prints the `eval resume` command and exits with status 130 at once.
-### Fixed
 
 - Tool calls are checked against the tool's input schema before they run: a
   missing required argument is a tool error, and so is an undeclared argument

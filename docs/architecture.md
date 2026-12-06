@@ -39,6 +39,8 @@ boundary. The exact guarantees and limits are described in
   │      capabilities declared/live probes, identity policy, cache      │
   │      router.py    which model is current, and which provider serves │
   │                   it — mid-run hot-swap at a turn boundary          │
+  │      reasoning.py `model.reasoning` → the request field each host   │
+  │                   reads, keyed by the provider's reasoning style    │
   │    tools/         registry (active/deferred) + sandboxed builtins; │
   │                   ToolRegistry owns the MCP sync/async bridge       │
   │    context/       assembly, budgeting, compaction, spill, skills   │
@@ -53,7 +55,6 @@ boundary. The exact guarantees and limits are described in
   │      control.py   RunControl: stop · steer · switch playbook/model  │
   │    skills.py      progressive-disclosure SKILL.md folders           │
   │    runner.py      assemble + drive a run; `hiveloom run [--stream]` │
-  │    serve.py       stdlib HTTP wrapper: POST /runs, GET /healthz     │
   │                                                                     │
   │  fork.py          re-enter a finished run at a model call; lineage  │
   │                                                                     │
@@ -64,6 +65,8 @@ boundary. The exact guarantees and limits are described in
   │                   (+ blueprints: house-style prompt fragments)      │
   │  evolve/          analyzer (Hive) → propose → gate → apply          │
   │    proposals.py   queue: create/list/get/apply/reject (Hive-backed) │
+  │  research/        research programs: director + measuring engine    │
+  │                   (`evolve --research`) — see docs/research.md      │
   │  package.py       portable <name>-<hash>.zip (+ Dockerfile, packs)  │
   │  serve/           HTTP surfaces (non-production)                    │
   │    simple.py      `hiveloom serve`: stdlib /runs + /healthz         │
@@ -73,7 +76,8 @@ boundary. The exact guarantees and limits are described in
   │    auth.py        authorized-keys store, bearer verification        │
   │    runslots.py    bounded run concurrency for POST /run             │
   │    app.py         Starlette app: auth + spec lock + endpoints       │
-  │  guide.py         AGENTS.md + skills/, packaged; `hiveloom guide`   │
+  │  guide.py         AGENTS.md, skills/, reference docs, packaged;     │
+  │                   `hiveloom guide`                                  │
   │  cli.py           Typer CLI over all of the above                   │
   │                                                                     │
   │  devtools/                                                          │
@@ -106,6 +110,13 @@ hiveloom run ./h --input notes.txt
   └─ auto-ingest the journal into the Hive
 ```
 
+`loop.max_turns` bounds act turns. When `context.assemble` compacts with the
+`summarize` method, the summarization request is a model call like any other
+(egress-screened, checked by `before_model_call` guardrails, journaled, and
+costed), but it does not spend a turn: `RunResult.compaction_calls` counts it
+separately. The `max_turns_hard_cap` guardrail counts every model call,
+compaction included.
+
 With `sequential_steps`, object steps sit above the same loop rather than
 creating another execution path. The policy filters the registry before each
 phase, blocks hidden calls again at dispatch, tracks required successful calls,
@@ -130,6 +141,17 @@ truncations, or exhaustion of `loop.max_turns`, end recovery. The partial output
 still passes through output hooks, guardrails, and verification; passing
 verification establishes success, otherwise the run reports `truncated`
 (CLI exit 4). Runs without verification also report `truncated` in this case.
+When the last turn hit the budget with no answer at all (no text and no tool
+call, typically a reasoning model that spent the budget thinking), the reason
+says so and names the reasoning tokens the provider reported; see
+[`models.md`](models.md#reasoning-control).
+
+Tool calls in a response cut off at `max_tokens` are not executed: each is
+answered with a tool error asking for a more compact call. The
+OpenAI-compatible provider normalizes a reply carrying tool calls whose
+reported completion count reached `model.max_tokens` to that stop reason,
+whatever finish reason the server sent, because vLLM reports `tool_calls` for
+a call it parsed at the cap.
 
 The journal records `turn_truncated`, and the Hive indexes `output_truncated`
 friction for evolution. An operator can raise the configured budget through
@@ -151,13 +173,13 @@ of it, not privileged paths around it.
 
 Every run is an append-only JSONL **journal** with a common envelope (`run_id`,
 `harness_name`, `harness_version_hash`, `seq`, `timestamp`, `prev`) and typed
-events (`run_started`, `context_append`, `context_system`, `context_tools`,
-`model_call`, `model_response`, `tool_call`, `tool_update`, `tool_result`,
-`tool_spilled`, `guardrail_triggered`, `hook_triggered`, `hook_error`,
-`context_compaction`, `playbook_switch`, `model_swap`,
-`provider_egress_redacted`, `provider_egress_blocked`, `tool_egress_blocked`,
-`network_access_decision`, `verification_result`,
-`run_finished`).
+events, among them `run_started`, `context_budget_default`, `context_append`,
+`context_system`, `context_tools`, `model_call`, `model_response`,
+`turn_truncated`, `tool_call`, `tool_update`, `tool_result`, `tool_spilled`,
+`guardrail_triggered`, `hook_triggered`, `hook_error`, `context_compaction`,
+`playbook_switch`, `model_swap`, `provider_egress_redacted`,
+`provider_egress_blocked`, `tool_egress_blocked`, `network_access_decision`,
+`verification_result`, and `run_finished`.
 
 Three properties make it more than a log, and each buys something concrete:
 
@@ -204,8 +226,10 @@ old Hive buckets stay usable.
 The Hive also derives a normalized friction index from redacted journal
 events. A recovered output validation failure or tool retry remains separate
 from final success and can be queried by category, component, model, time, and
-recovery state. The index stores bounded summaries and fingerprints, not raw
-tool or model payloads.
+recovery state, or counted per `(category, component)` with
+`hiveloom stats --friction-by-component`. A playbook switch refused by its gate
+is indexed as `playbook_gate_refusal`. The index stores bounded summaries and
+fingerprints, not raw tool or model payloads.
 
 External scorers can attach immutable numeric observations to an indexed run.
 These `RunMetric` records remain separate from binary deferred outcomes and

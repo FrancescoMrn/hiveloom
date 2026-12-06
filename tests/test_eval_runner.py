@@ -261,11 +261,24 @@ def test_concurrency_limit_and_manifest_order_are_deterministic(tmp_path: Path):
     active = 0
     maximum_active = 0
 
+    # A constrained single-core runner can serialize the two 20 ms cells before
+    # they overlap, so pin the first pair of executions onto a barrier. This
+    # makes the max-concurrency assertion deterministic while preserving intent:
+    # the pool still runs at most `concurrency` cells at a time.
+    pair_lock = threading.Lock()
+    entered = 0
+    pair = threading.Barrier(2)
+
     def execute(**kwargs):
-        nonlocal active, maximum_active
+        nonlocal active, maximum_active, entered
+        with pair_lock:
+            this = entered
+            entered += 1
         with state_lock:
             active += 1
             maximum_active = max(maximum_active, active)
+        if this < 2:
+            pair.wait()
         time.sleep(0.02)
         try:
             return _completed_result(**kwargs)
@@ -309,6 +322,7 @@ def test_model_outcome_and_infrastructure_error_remain_distinct(tmp_path: Path):
             raise ConnectionError("synthetic runner transport failure")
         result = _completed_result(**kwargs)
         result.status = "error"
+        result.failure_kind = "provider_error"
         return result
 
     manifest = run_eval(
@@ -327,6 +341,8 @@ def test_model_outcome_and_infrastructure_error_remain_distinct(tmp_path: Path):
     assert infrastructure.error_phase == "execution"
     assert infrastructure.error_type == "ConnectionError"
     assert model_error.run_status == "error"
+    assert model_error.failure_kind == "provider_error"
+    assert infrastructure.failure_kind == ""
     assert model_error.scorer_status == "success"
 
 

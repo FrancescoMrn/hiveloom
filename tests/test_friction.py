@@ -261,6 +261,125 @@ def test_unrecovered_categories_and_filters_use_run_provenance(tmp_path: Path):
     assert provider[0]["recovered"] is False
 
 
+def _refusal(to: str = "gated", reason: str = "data is stale, refresh first") -> tuple:
+    return (
+        "playbook_switch",
+        {"to": to, "from": "overview", "ok": False, "refused_reason": reason},
+    )
+
+
+def test_refused_playbook_switch_is_indexed_as_friction(tmp_path: Path):
+    trace = _write_events(tmp_path, "refused", [_refusal()])
+
+    with Hive(tmp_path / "hive.db") as hive:
+        hive.ingest_trace_file(trace)
+        [event] = hive.list_friction("hl-friction")
+
+    assert event["category"] == "playbook_gate_refusal"
+    assert event["component"] == "gated"
+    assert "stale" in event["summary"]
+    assert len(event["summary"]) <= 500
+    assert event["recovered"] is True
+
+
+def test_switch_without_playbooks_is_indexed_under_a_sentinel_component(tmp_path: Path):
+    trace = _write_events(
+        tmp_path,
+        "no-playbooks",
+        [
+            (
+                "playbook_switch_failed",
+                {
+                    "from": "",
+                    "to": "gated",
+                    "reason": "",
+                    "refused_reason": "this harness declares no playbooks",
+                    "ok": False,
+                },
+            )
+        ],
+    )
+
+    with Hive(tmp_path / "hive.db") as hive:
+        hive.ingest_trace_file(trace)
+        [event] = hive.list_friction("hl-friction")
+
+    assert event["category"] == "playbook_gate_refusal"
+    assert event["component"] == "no_playbooks"
+
+
+def test_successful_playbook_switches_are_not_friction(tmp_path: Path):
+    trace = _write_events(
+        tmp_path,
+        "switched",
+        [
+            ("playbook_switch", {"to": "overview", "from": "", "ok": True, "notes": ""}),
+            ("playbook_switch", {"to": "gated", "from": "overview", "ok": True}),
+        ],
+    )
+
+    with Hive(tmp_path / "hive.db") as hive:
+        hive.ingest_trace_file(trace)
+        count = hive._conn.execute(
+            "SELECT COUNT(*) FROM friction_events WHERE run_id='switched'"
+        ).fetchone()[0]
+
+    assert count == 0
+
+
+def test_playbook_refusal_is_recovered_only_when_the_run_succeeds(tmp_path: Path):
+    succeeded = _write_events(tmp_path, "refused-ok", [_refusal()])
+    errored = _write_events(tmp_path, "refused-error", [_refusal()], status="error")
+    limited = _write_events(tmp_path, "refused-limit", [_refusal()], status="max_turns")
+
+    with Hive(tmp_path / "hive.db") as hive:
+        for trace in (succeeded, errored, limited):
+            hive.ingest_trace_file(trace)
+        rows = hive.list_friction("hl-friction", category="playbook_gate_refusal")
+
+    by_run = {row["run_id"]: row["recovered"] for row in rows}
+    assert by_run == {"refused-ok": True, "refused-error": False, "refused-limit": False}
+
+
+def test_playbook_refusal_surfaces_through_friction_queries(tmp_path: Path):
+    trace = _write_events(tmp_path, "refused", [_refusal()])
+
+    with Hive(tmp_path / "hive.db") as hive:
+        hive.ingest_trace_file(trace)
+        listed = hive.list_friction("hl-friction", category="playbook_gate_refusal")
+        summary = hive.friction_summary(
+            "hl-friction",
+            category="playbook_gate_refusal",
+            component="gated",
+            recovered=True,
+        )
+        wrong = hive.friction_summary(
+            "hl-friction", category="playbook_gate_refusal", component="elsewhere"
+        )
+        components = hive.friction_by_component("hl-friction", include_swapped=True)
+
+    assert [(row["category"], row["component"]) for row in listed] == [
+        ("playbook_gate_refusal", "gated")
+    ]
+    assert summary["events"] == 1
+    assert summary["categories"][0]["category"] == "playbook_gate_refusal"
+    assert wrong["events"] == 0
+    assert [(row["category"], row["component"]) for row in components] == [
+        ("playbook_gate_refusal", "gated")
+    ]
+
+
+def test_playbook_refusal_summary_is_bounded(tmp_path: Path):
+    trace = _write_events(tmp_path, "long", [_refusal(reason="stale " * 250)])
+
+    with Hive(tmp_path / "hive.db") as hive:
+        hive.ingest_trace_file(trace)
+        [event] = hive.list_friction("hl-friction")
+
+    assert event["summary"]
+    assert len(event["summary"]) <= 500
+
+
 def test_hive_migrates_old_runs_and_prunes_friction(tmp_path: Path):
     db = tmp_path / "legacy.db"
     connection = sqlite3.connect(db)

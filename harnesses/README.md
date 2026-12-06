@@ -12,9 +12,24 @@ look for. They were built — and are changed — only through the CLI (`init`,
 | [ranked-retrieval](ranked-retrieval) | answer engineering questions from a 25-record knowledge base, in the words people actually use | enforced phases, a verify-first search tool and grounded ids keep a small model honest; a local eval measures recall and nDCG, and a research program attacks the vocabulary gap with measured experiments |
 | [log-forensics](log-forensics) | find the dominant failure, error count and build digest in a 77 KB production log | a confined, allowlisted shell whose output is larger than the context, spilled whole and read back by handle; a second run recalls the first |
 
-All three need an API key for their provider (`ANTHROPIC_API_KEY` by default;
-any provider works through `hiveloom set model provider/model-id`). On a small
-model a run costs well under a cent.
+The demo projects pin hiveloom 1.4.0. Before publication, use this release
+checkout from a demo folder with `uv run --project ../.. hiveloom … --json`;
+a standalone `uv sync` needs the published package. Hosted providers need an
+API key (`ANTHROPIC_API_KEY` for the default). Local providers need a running
+server. Cost depends on the chosen model and run; historical small-model runs
+were under a cent.
+
+## Follow the improvement loop
+
+Start with `ranked-retrieval` to see a problem become an experiment: people
+phrase questions differently from the knowledge base, the eval measures the
+recall gap, and research tests candidates against that evidence. Each round
+can teach the next one without guaranteeing a winning change.
+
+For a loose goal without an eval, follow the offline `research-lab` below.
+Its concepts and seed requests become an acceptance contract for review, then
+working cases, experiments, sealed confirmation, and a proposal. Scripted
+models demonstrate the mechanics; they do not measure real-model gains.
 
 ## In the workbench
 

@@ -10,6 +10,13 @@ whole spec and rolls back on error, and the contract is machine-emittable
 (`hiveloom schema --json`). This file is the entry point for an agent driving
 the library; humans should start at [README.md](README.md).
 
+A task can start as a loose problem and example requests. Build a first
+harness, then use an eval or concepts-mode research to make acceptance criteria
+explicit. The director explores candidates using accumulated run evidence; the
+engine measures them, confirms on sealed cases, and queues a reviewable change.
+New runs and real-world outcome labels inform later cycles. Improvement must
+be measured; neither a passing shape check nor another iteration guarantees it.
+
 ## Ground rules
 
 1. **Never hand-edit `harness.yaml`.** Construct via `init`/`add`/`set`/

@@ -20,7 +20,7 @@ hiveloom explain <path>       # field docs, e.g. `hiveloom explain context.compa
 |---|---|---|
 | `schema_version` | Harness document format | defaults to `0.2.0`; legacy `version` still loads and `hiveloom migrate HARNESS --json` rewrites it atomically |
 | `name` / `description` | Identity (Hive + packaging) | required |
-| `model` | The executor model | `provider` (builtin: `claude`), `id` (default `claude-haiku-4-5`), `max_tokens` (validated against registered `max_output_tokens` when known), `params` (bounded provider fields; see [models.md](models.md#provider-request-parameters)), `temperature` (optional; unset = omitted from API calls — current Anthropic models reject it as deprecated) |
+| `model` | The executor model | `provider` (builtin: `claude`), `id` (default `claude-haiku-4-5`), `max_tokens` (validated against registered `max_output_tokens` when known), `reasoning` (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`; `default` sends nothing; see [models.md](models.md#reasoning-control)), `params` (bounded provider fields; see [models.md](models.md#provider-request-parameters)), `temperature` (optional; unset = omitted from API calls — current Anthropic models reject it as deprecated) |
 | `system_prompt` | System prompt for the executor | required; the evolver may rewrite it |
 | `tools` | Tools available to the loop | list of `{builtin: name}` or `{code: path.py:fn, description: ...}` |
 | `mcp_servers` | MCP servers whose tools join the loop | `transport: stdio\|http`; discovered eagerly (incl. `run --dry-run`); **always frozen** |
@@ -608,9 +608,10 @@ enforced), so the trace says why vitest or a JVM died.
 
 Where the platform has a sandbox — `bwrap` (bubblewrap) on Linux,
 `sandbox-exec` on macOS — it also gets **kernel-enforced isolation**: the
-filesystem readable but writable only inside the harness directory, a private
-`/tmp` (another process's scratch files are not part of the machine a command
-gets to see), no network at all unless `network: true`, and — unless
+filesystem readable but writable only inside the harness directory and private
+scratch. Linux mounts a private `/tmp`; macOS denies access to shared temporary
+trees except for this invocation's scratch and workspace. Another process's
+temporary files remain inaccessible. There is no network unless `network: true`, and — unless
 `hide_home: false` — no access to the user's home directory, where SSH keys,
 cloud credentials, shell history and the Hive itself live.
 
@@ -919,10 +920,15 @@ What travels on that wire:
   Claude Desktop) launches `hiveloom mcp serve` — it too passes a minimal
   environment, so the key has to be configured in the host's server entry or
   in the harness folder.
-- **The result, always as data.** `{status, output, reason, turns, cost_usd,
-  run_id, verdicts}`. A peer that could not even start (no API key, an
-  untrusted folder) answers `status: "error"` with the reason in `reason` —
-  never a protocol error the calling model cannot read.
+- **The result, always as data.** `{status, output, reason, failure_kind,
+  turns, cost_usd, run_id, verdicts}`. A peer that could not even start (no
+  API key, an untrusted folder) answers `status: "error"` with the reason in
+  `reason` — never a protocol error the calling model cannot read. A run that
+  ended as `error` also names its `failure_kind` (`provider_unreachable`,
+  `provider_error`, `context_overflow`, `policy` for a policy hook that failed
+  on its own, `tool_abort` or `unknown`), so a runner can tell infrastructure
+  from the agent's own outcome without parsing the reason. A delegated run
+  adopts the peer's kind with its status.
 - **Artifacts.** A peer run's `RunResult.artifacts` come back in the same
   `_hiveloom` envelope described above, so they land on the caller's
   `RunResult.artifacts`.
