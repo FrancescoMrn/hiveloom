@@ -35,7 +35,9 @@ convert Darwin bytes and Linux KiB consistently.
   88.37% combined statement/branch coverage (required minimum 85%).
 - After the port-zero hardening, 240 focused confinement, spill, cloud,
   streaming, and reasoning tests passed, with one platform skip.
-- Supported Python 3.11–3.13 matrix: results recorded below when complete.
+- Supported local matrix passes: Python 3.11 has 2,068 passed / one skip;
+  Python 3.12 and 3.13 each have 2,070 passed / one skip (including the two
+  subsequently added port-zero regression cases).
 - `uv run ruff check .`, `uv lock --check`, and `git diff --check` pass.
 - `uv build` builds the 1.4.0 sdist and wheel; metadata is checked with Twine.
 - Installed-wheel QA passes all 16 checks: import/version, 22 packaged guides,
@@ -45,6 +47,12 @@ convert Darwin bytes and Linux KiB consistently.
   checks, and installed launcher/UI/API smoke test pass.
 - All 155 relative Markdown file links resolve. README, website quickstart,
   and landing-page construction/dry-run snippets execute in isolated folders.
+
+GitHub CI for implementation commit `7d10b6d`:
+[run 47691987613](https://github.com/FrancescoMrn/hiveloom/actions/runs/47691987613).
+Lint, example validation, distribution smoke, workbench, and Linux Python 3.12
+passed at handoff; check the remaining Linux Python 3.11/3.13 jobs before merge.
+The final follow-up commit changes only this readiness record.
 
 Local validation uses fake providers and isolated state. Live provider QA and
 mutable web benchmarks were not rerun: no provider credentials are configured.
@@ -70,8 +78,8 @@ PR refs and local branches also retain the excluded work.
 | #76 | Deferred: a separate run-wide deadline/retry-policy feature. Close without merging; preserve the PR and commit `e9264bb`. |
 | #105 | Deferred: additional dependency upgrades beyond the tested lockfile. Close without merging; its head `2bfdd8b` is in the local bundle and PR. |
 
-Seven obsolete `origin` branches are removed after the release branch is
-pushed. The three streaming/failure branches are ancestors of the integrated
+Seven obsolete `origin` branches were removed after the release branch was
+pushed. All eight old PRs were closed with disposition comments. The three streaming/failure branches are ancestors of the integrated
 #103 head. The Dependabot-target branch's patch is already present.
 
 ## Website and publication handoff
@@ -85,11 +93,23 @@ its documentation promises. Deployment checks the docs before upload and
 stamps CSS with a portable implementation on macOS/Linux.
 
 Website validation: 21 preview pages, 1,102 internal references, 14 landing-page
-local references; build and version checks pass. No deployment was performed:
-Wrangler is unauthenticated and no Cloudflare token is configured. Live docs
-requests from this environment return HTTP 403; public reachability needs to
-be checked with deployment access. Workbench 0.2.0 is published separately on
-npm; preview-only UI instructions use the release source.
+local references; build and version checks pass. Both sites were deployed to
+production after the operator supplied Cloudflare access:
+
+- Landing: https://get.hiveloom.cloud/ — deployment
+  https://9c08b4ff.hiveloom-site.pages.dev
+- Docs: https://docs.hiveloom.cloud/ — deployment
+  https://01e6a7f5.docs-hiveloom.pages.dev
+- Post-deployment verification: 12 docs routes return HTTP 200 and match the
+  local artifact bytes, including stable, preview, historical, raw Markdown,
+  version metadata, and agent indexes. The landing page matches its source
+  after normalizing the stylesheet content hash. Earlier automated 403
+  responses were not reproduced by these live curl checks.
+- Preview repository links target `release/1.4.0` instead of older `main`
+  content. The deploy script preserves the generated artifact on exit.
+
+Workbench 0.2.0 is published separately on npm; preview-only UI instructions
+use the release source. No credentials were committed or printed.
 
 Before publishing:
 
@@ -101,5 +121,5 @@ Before publishing:
    `publish_pypi=true`.
 4. After publication is verified, reconcile website release wording, snapshot
    1.4.0, update stable/version metadata, and run site checks. Authenticate
-   Cloudflare and deploy, then verify the live routes and version metadata.
-   The prepared preview can be deployed earlier while 1.3.0 stays stable.
+   Cloudflare and deploy the stable edition, then verify live routes and
+   version metadata. The current production preview already keeps 1.3.0 stable.
