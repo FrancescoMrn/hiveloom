@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop, "release/**"]
   pull_request:
 
 permissions:
@@ -98,12 +98,12 @@ jobs:
       - name: Validate every demo and fixture harness
         run: |
           for harness in harnesses/*/ tests/fixtures/harnesses/*/; do
-            uv run hiveloom validate "$harness"
+            uv run hiveloom validate "$harness" --json
           done
       - name: Dry-run the example summarizer
         run: >
           uv run hiveloom run tests/fixtures/harnesses/example-summarizer
-          --input tests/fixtures/harnesses/example-summarizer/notes.txt --dry-run
+          --input-file tests/fixtures/harnesses/example-summarizer/notes.txt --dry-run --json
 
   workbench:
     name: Workbench (frontend + distribution)

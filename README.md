@@ -7,14 +7,19 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://github.com/FrancescoMrn/hiveloom/blob/main/pyproject.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/FrancescoMrn/hiveloom/blob/main/LICENSE)
 
-**Confine an agent to one job — and make success provable.**
+**Turn a loose problem into an agent that improves from evidence.**
 
-**An agent is a model plus its harness.** hiveloom turns the harness for a
-repeatable task into a self-contained folder: the task, tools, context, budgets,
-stopping rules, and validators that decide whether the result may be returned
-as a success. A human or a capable coding agent can declare that boundary; a
-smaller model can then execute inside it repeatedly. The runtime enforces what
-the prompt alone cannot.
+**An agent is a model plus its harness.** hiveloom makes that harness a portable
+folder: instructions, tools, context, budgets, stopping rules, and acceptance
+checks. Start with a problem and examples of what matters, explore a solution,
+and run it against data. Each iteration leaves evidence for the next: results,
+validator feedback, costs, and failure patterns.
+
+A builder agent or human defines the operating boundary. An executor model
+works inside it; a research director can investigate the evidence and propose
+changes. The engine measures those changes, keeps safety policy frozen, and
+returns a proposal for review. Improvement is a measured outcome, never a
+promise that every iteration will win.
 
 ![Task success by model, raw versus the same model inside a hiveloom harness](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/01-task-success.png)
 
@@ -24,7 +29,7 @@ at this sample size, and one is slightly worse. Which is the point:
 [the evidence is measured per task and model](#measured-performance), not
 assumed.
 
-> **Status:** `1.3.0`. The spec, CLI, Python SDK, runtime, journal/Hive
+> **Release candidate:** `1.4.0` (package publication pending). The spec, CLI, Python SDK, runtime, journal/Hive
 > memory, generation, gated evolution, packaging, MCP integration, and HTTP
 > serving surfaces are implemented, along with playbooks, structured artifacts,
 > run control, delegation between harnesses, run-scoped notes and durable
@@ -34,6 +39,32 @@ assumed.
 > director model improves a harness through experiments a deterministic engine
 > measures, and a tamper-evident run journal you
 > can fork from, replay, and read in [the workbench](#the-workbench).
+
+## From a problem to a measured solution
+
+You do not need a finished workflow to begin. Describe the job, supply a few
+representative requests, and identify what a good result should satisfy.
+Construct a first harness through the CLI or use `hiveloom generate` to draft
+one. With an eval, research can immediately compare candidates. Without one,
+[concepts mode](docs/research.md#11-concepts-mode-no-eval-only-what-you-care-about)
+drafts criteria and cases for your approval before experimenting.
+
+1. **Frame the problem.** Define acceptance checks, permitted tools, mutable
+   fields, and a budget. A loose goal becomes an explicit evaluation contract.
+2. **Explore and measure.** Run cases, inspect the journal and `signal`, then
+   test hypotheses against the current harness on the same working cases.
+3. **Learn across iterations.** Use observed failures and case comparisons to
+   design the next candidate. Stop on the goal, limits, lack of progress, or
+   evidence that the allowed changes have reached a ceiling.
+4. **Review and repeat.** Confirm a candidate on sealed cases, review its
+   proposal, deploy it, and collect new runs and real-world outcomes to inform
+   another improvement cycle.
+
+[`ranked-retrieval`](harnesses/ranked-retrieval) walks through an existing eval
+and a vocabulary-gap research program. The offline
+[`research-lab`](tests/fixtures/harnesses/research-lab) demonstrates both eval
+and concepts modes without credentials. See [research programs](docs/research.md)
+for the complete loop, contract approval, budgets, and evidence limits.
 
 ## Why hiveloom: task confinement
 

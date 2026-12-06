@@ -20,8 +20,8 @@ Use the CLI construction commands when changing a harness. They validate and
 roll back invalid mutations:
 
 ```bash
-uv run hiveloom validate tests/fixtures/harnesses/example-summarizer
-uv run hiveloom run tests/fixtures/harnesses/example-summarizer --input notes.txt --dry-run
+uv run hiveloom validate tests/fixtures/harnesses/example-summarizer --json
+uv run hiveloom run tests/fixtures/harnesses/example-summarizer --input-file tests/fixtures/harnesses/example-summarizer/notes.txt --dry-run --json
 ```
 
 The demo harnesses in `harnesses/` are ordinary committed folders, each
@@ -78,8 +78,8 @@ Building needs the Node toolchain (22+), which lives entirely under
 `devtools/ui/`.
 
 ```sh
-scripts/build_workbench.sh            # compiles the frontend, then builds sdist + wheel
-scripts/build_workbench.sh --check    # also installs the wheel and checks it serves
+scripts/build_workbench.sh            # compiles the frontend and packs the npm tarball
+scripts/build_workbench.sh --check    # also installs the tarball and checks UI + API
 ```
 
 CI runs that same script on every pull request (the `workbench` job), so a

@@ -1,5 +1,17 @@
 # Research programs: evolving autonomously
 
+Start with a problem, an initial harness, and a way to recognize a useful
+result. The solution can emerge through iterations: the director reads what
+happened, proposes a hypothesis, and uses the next experiment's data to decide
+what to try next. If you have concepts and example requests instead of an eval,
+[concepts mode](#11-concepts-mode-no-eval-only-what-you-care-about) drafts the
+criteria and cases for your approval first.
+
+The evidence accumulates; improvement is conditional on what it shows. A
+program can reject every candidate or stop at a ceiling. Deploying a reviewed
+change starts another cycle of real runs, outcome labels, and measured
+improvement rather than ending the learning process.
+
 `hiveloom evolve` is the deliberate step. You run it, read the proposal, and
 decide. A research program is the same step run **autonomously**: an external
 director runs it round after round, unattended, and you come back to one

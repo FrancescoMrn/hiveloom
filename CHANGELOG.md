@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - unreleased
+
+The evidence-driven iteration release: start from a problem, make acceptance
+criteria explicit, and explore candidate solutions through bounded experiments.
+Reasoning controls, clearer tool failures, durable eval checkpoints, and
+reviewed playbook prose edits make those iterations easier to run and inspect.
+Historical benchmark results are not fresh measurements of this release.
+
 ### Added
 
 - Evolution can now rewrite Markdown files already declared as playbook
@@ -66,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`reasoning: true` in the model registry) runs with `model.reasoning` left at
   `default` and `model.max_tokens` under 2048. `validate --json` and the dry-run
   output gain a `warnings` list.
+
 ### Changed
 
 - Compaction's summarization calls no longer spend `loop.max_turns`: `turns`
@@ -79,7 +88,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run whose `context.max_input_tokens` is still the schema default while the
   model declares a larger `context_window` emits a `context_budget_default`
   event and a warning on `RunResult.warnings` and the CLI.
-### Changed
 
 - The `shell` tool's description carries the allowlist, a refusal names the
   allowed forms of the command the model tried (and that pipes are never
@@ -90,6 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `[stderr]`/`[stdout]` labels so a spilled test run keeps its summary in
   the preview tail. The spill marker also names `transform_result` when
   transforms are on.
+
 ### Fixed
 
 - The OpenAI-compatible provider retries an HTTP 200 whose body is JSON cut
@@ -113,7 +122,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packaged zip, reusing the same `is_sensitive_path` predicate packaging uses,
   instead of trusting the server excluded them, so a buggy or malicious linked
   server can no longer overwrite the local link config or secrets.
-### Fixed
 
 - Eval resume accepts an explicit higher infrastructure retry ceiling after an
   outage exhausts the previous budget. The SDK and CLI retain attempt history,
@@ -127,13 +135,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by an SDK `execute_cell` callback after the trace was written. Atomic, redacted
   result checkpoints let scoring resume without executing the agent again, even
   when tracing is disabled; existing trace-only evals still resume.
-### Fixed
 
 - Ctrl-C, `SIGTERM` or `SIGHUP` during `eval run` or `eval resume` no longer
   spends an infrastructure attempt on the cell in flight or lets queued cells
   start: the cell returns to `pending` with `error_phase: interrupted`, the
   command prints the `eval resume` command and exits with status 130 at once.
-### Fixed
 
 - Tool calls are checked against the tool's input schema before they run: a
   missing required argument is a tool error, and so is an undeclared argument

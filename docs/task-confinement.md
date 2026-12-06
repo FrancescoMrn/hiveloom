@@ -1,6 +1,7 @@
 # Task confinement
 
-**A hiveloom harness confines an agent to one job and makes success provable.**
+**A hiveloom harness bounds how an agent explores a problem, executes a task,
+and improves from evidence.**
 
 General-purpose agents are designed to accept many kinds of work. A hiveloom
 harness takes the opposite approach: start with one repeatable task, give the
@@ -32,6 +33,26 @@ Hiveloom is agent-native at both ends of that lifecycle:
 
 This separates expensive, broad reasoning at build and improvement time from
 cheap, bounded execution in the hot path.
+
+## The workflow can emerge from the problem
+
+Task confinement does not require knowing the solution before building the
+harness. Start with an initial task, permitted capabilities, and the properties
+a useful answer should satisfy. The workflow and instructions can change as
+you learn; the safety boundary remains enforced throughout.
+
+With an existing eval, a research director investigates runs and proposes
+candidate changes. With concepts and seed requests, it first drafts an
+acceptance contract and cases for human approval. A deterministic engine then
+runs experiments, compares candidates, reserves sealed confirmation, and
+stops on goals, budgets, futility, or a ceiling. It queues a proposal for
+review; `--yes` explicitly authorizes eligible application.
+
+Each cycle adds evidence for later decisions: tool results, verifier feedback,
+case metrics, costs, and outcome labels. Measured improvement may mean keeping
+a candidate, rejecting it, or learning that the allowed changes cannot solve
+the remaining problem. See [Research programs](research.md) and
+[Signal-driven evolution](signal-driven-evolution.md).
 
 ## What the harness confines
 
