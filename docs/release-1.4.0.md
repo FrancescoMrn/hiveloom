@@ -48,6 +48,16 @@ convert Darwin bytes and Linux KiB consistently.
 - All 155 relative Markdown file links resolve. README, website quickstart,
   and landing-page construction/dry-run snippets execute in isolated folders.
 
+A later Python 3.11 run exposed test isolation in the workbench research tests:
+the copilot test requested a stop but returned while its worker was still
+running. That worker could load an extension while the next test reset the
+registry, causing a duplicate offline-provider registration. The research
+fixture now stops and drains workers before its environment is restored, and
+the copilot test explicitly waits for shutdown. Diagnostics confirmed a live
+worker before the fix and none after it; all 112 workbench tests pass locally
+on Python 3.11. Current release checks are on
+[PR #106](https://github.com/FrancescoMrn/hiveloom/pull/106/checks).
+
 GitHub CI for implementation commit `7d10b6d`:
 [run 47691987613](https://github.com/FrancescoMrn/hiveloom/actions/runs/47691987613).
 All seven baseline jobs passed, including Linux Python 3.11–3.13, packaging,
