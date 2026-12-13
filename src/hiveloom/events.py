@@ -102,10 +102,20 @@ class EventBus:
         Each result dict is tagged with the handler's name under ``_handler``
         so call sites can attribute blocks/patches in the trace.
         """
+        from hiveloom.loop.control import TurnStopped, current_stream, resolve
+
+        stream = current_stream.get()
         results: list[dict[str, Any]] = []
         for sub in self._subs.get(event, []):
             try:
-                outcome = sub.func(payload)
+                if stream is not None:
+                    stream.check()
+                outcome = resolve(sub.func(payload))
+            except TurnStopped:
+                # The terminal event is already journaled and must never be emitted twice.
+                if event == "run_finished":
+                    break
+                raise
             except Exception as exc:  # noqa: BLE001 - handlers must never crash the run
                 if self.trace is not None:
                     self.trace.emit(

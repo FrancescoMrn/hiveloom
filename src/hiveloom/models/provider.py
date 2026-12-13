@@ -18,7 +18,11 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextvars import ContextVar
+from fractions import Fraction
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -472,3 +476,82 @@ class ModelProvider(ABC):
         return (weighted_input / 1_000_000) * in_price + (
             usage.output_tokens / 1_000_000
         ) * out_price
+
+
+class BudgetHalt(BaseException):
+    """Stop even when a nested policy would otherwise recover from a provider error."""
+
+
+class AttemptBudget:
+    """A shared USD balance backed by host-guaranteed per-request ceilings."""
+
+    def __init__(self, limit_usd: float, maximum_usd: Callable[[ModelConfig], float | None]):
+        if type(limit_usd) not in (int, float) or not math.isfinite(limit_usd) or limit_usd < 0:
+            raise ValueError("expected a finite nonnegative USD limit")
+        self._remaining = Fraction(str(limit_usd))
+        self._maximum = maximum_usd
+        self._lock = threading.Lock()
+
+    @property
+    def remaining_usd(self) -> float:
+        with self._lock:
+            return float(self._remaining)
+
+    def _reserve(self, config: ModelConfig) -> Fraction:
+        maximum = self._maximum(config.model_copy(deep=True))
+        if type(maximum) not in (float, int) or not math.isfinite(maximum) or maximum < 0:
+            raise BudgetHalt("unknown maximum cost for model attempt")
+        amount = Fraction(str(maximum))
+        with self._lock:
+            if amount > self._remaining:
+                raise BudgetHalt("insufficient budget for model attempt")
+            self._remaining -= amount
+        return amount
+
+    def _settle(self, reserved: Fraction, response: ModelResponse) -> None:
+        cost, source = response.resolved_cost_usd(0)
+        if source == "billed":
+            refund = reserved - Fraction(str(cost))
+            with self._lock:
+                self._remaining += refund
+            if refund < 0:
+                raise BudgetHalt("billed cost exceeded guaranteed maximum")
+
+
+_retry: ContextVar[Callable[[], None] | None] = ContextVar("model_retry", default=None)
+
+
+def reserve_retry() -> None:
+    """Providers must call this before each additional physical send."""
+    reserve = _retry.get()
+    if reserve is not None:
+        reserve()
+
+
+def complete_attempt(
+    provider: ModelProvider, *, config: ModelConfig, **kwargs: Any
+) -> ModelResponse:
+    from hiveloom.loop.control import current_stream
+
+    stream = current_stream.get()
+    if stream is None:
+        return provider.complete(config=config, **kwargs)
+
+    reserved = Fraction(0)
+
+    def reserve():
+        nonlocal reserved
+        stream.check()
+        if stream.budget is not None:
+            reserved = stream.budget._reserve(config)
+        stream.check()
+
+    def send():
+        _retry.set(reserve)
+        reserve()
+        return provider.complete(config=config, **kwargs)
+
+    response = stream.call_model(send)
+    if stream.budget is not None:
+        stream.budget._settle(reserved, response)
+    return response

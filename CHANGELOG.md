@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Stream ordered run events with `stream_harness`, cancel pending async calls,
+  and share an optional `AttemptBudget` across model attempts.
+
 ## [1.4.0] - 2026-12-06
 
 The evidence-driven iteration release: start from a problem, make acceptance

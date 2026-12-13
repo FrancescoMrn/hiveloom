@@ -263,6 +263,7 @@ class TraceWriter:
         redact_paths: list[str] | None = None,
         level: str = "journal",
         on_event=None,
+        publish=None,
         harness_id: str = "",
     ):
         self._dir = ensure_trace_root(trace_dir)
@@ -288,6 +289,7 @@ class TraceWriter:
         # public, and an embedding caller may pass either.
         self._level = {"full": "journal", "tool_calls_only": "summary"}.get(level, level)
         self._on_event = on_event
+        self._publish = publish
         # Parallel tool execution emits tool_update/tool events from worker
         # threads; seq assignment and the file append must stay atomic.
         self._lock = threading.Lock()
@@ -382,6 +384,8 @@ class TraceWriter:
             with self._path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
             self._prev_hash = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            if self._publish is not None:
+                self._publish(event)
         if self._on_event is not None:
             try:
                 self._on_event(event)

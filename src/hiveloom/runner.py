@@ -9,11 +9,14 @@ discovery is eager.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import logging
 import re
+import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextvars import copy_context
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -23,11 +26,11 @@ from hiveloom.confine import ConfinementUnavailable
 from hiveloom.context.manager import ContextManager
 from hiveloom.events import build_event_bus
 from hiveloom.guardrails.builtin import build_guardrails
-from hiveloom.logging.trace import TraceWriter, spec_version_hash
+from hiveloom.logging.trace import TraceEvent, TraceWriter, spec_version_hash
 from hiveloom.loop.agent_loop import AgentLoop, RunResult
-from hiveloom.loop.control import RunControl
+from hiveloom.loop.control import RunControl, Stream, current_stream
+from hiveloom.models.provider import AttemptBudget, ModelProvider
 from hiveloom.models.provider import ModelConfig as ProviderModelConfig
-from hiveloom.models.provider import ModelProvider
 from hiveloom.models.router import ModelRouter
 from hiveloom.package import resolve_trace_dir
 from hiveloom.playbooks import PlaybookManager, load_playbooks
@@ -447,6 +450,7 @@ def run_harness(
         )
 
         version_hash = spec_version_hash(spec, base)
+        stream = current_stream.get()
         trace = TraceWriter(
             run_boundary.trace_dir,
             run_id=run_id,
@@ -458,6 +462,7 @@ def run_harness(
             redact_paths=spec.logging.redact.paths,
             level=spec.logging.level,
             on_event=on_event,
+            publish=stream.publish if stream and stream.control is control else None,
         )
         events = build_event_bus(spec, base, trace)
         # Named context_manager, not context: the `context` parameter is the
@@ -497,7 +502,7 @@ def run_harness(
         if router is not None:
             router.close()
 
-    if ingest:
+    if ingest and current_stream.get() is None:
         indexed = _ingest_trace(trace.path, hive_path)
         if indexed:
             # Auto-propose needs this run ingested before it can count the failure.
@@ -783,3 +788,48 @@ def _default_provider(base: Path, provider_name: str) -> ModelProvider:
     from hiveloom import ext
 
     return ext.build_provider(provider_name, base)
+
+
+async def stream_harness(
+    harness_dir: str | Path,
+    input_value: str | None = None,
+    *,
+    control: RunControl | None = None,
+    budget: AttemptBudget | None = None,
+    **kwargs: Any,
+) -> AsyncIterator[TraceEvent]:
+    """Stream ordered trace events without ingestion or post-run model work."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[TraceEvent | BaseException | None] = asyncio.Queue()
+
+    def publish(item):
+        if not closed:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+
+    def worker():
+        current_stream.set(stream)
+        try:
+            run_harness(
+                harness_dir, input_value, control=stream.control, **kwargs,
+            )
+        except BaseException as exc:
+            publish(exc)
+        else:
+            publish(None)
+
+    closed = False
+    stream = Stream(loop, control or RunControl(), budget, publish)
+    threading.Thread(target=copy_context().run, args=(worker,), daemon=True).start()
+    try:
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    except (asyncio.CancelledError, GeneratorExit):
+        closed = True
+        if not stream.control.stop_requested():
+            stream.control.request_stop()
+        raise

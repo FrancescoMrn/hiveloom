@@ -26,6 +26,7 @@ from hiveloom.models.provider import (
     ProviderUnreachable,
     ToolCall,
     Usage,
+    reserve_retry,
     validate_model_params,
 )
 from hiveloom.models.reasoning import claude_reasoning_fields
@@ -162,6 +163,11 @@ class ClaudeProvider(ModelProvider):
 
     # ------------------------------------------------------------------ #
     def _call_with_backoff(self, **kwargs):
+        from hiveloom.loop.control import current_stream
+
+        client = self._client
+        if current_stream.get() is not None:
+            client = client.with_options(max_retries=0)
         anthropic = self._anthropic
         retriable = (
             anthropic.RateLimitError,
@@ -175,9 +181,11 @@ class ClaudeProvider(ModelProvider):
         )
         last_exc: Exception | None = None
         for attempt in range(_MAX_RETRIES + 1):
+            if attempt:
+                reserve_retry()
             try:
                 params = {k: v for k, v in kwargs.items() if v not in (None, "")}
-                return self._client.messages.create(**params)
+                return client.messages.create(**params)
             except retriable as exc:  # type: ignore[misc]
                 last_exc = exc
                 if attempt == _MAX_RETRIES:
