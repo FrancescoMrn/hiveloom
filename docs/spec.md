@@ -1031,12 +1031,12 @@ schema --json` and validate its components with `hiveloom eval validate`; see
 │   ├── traces/           # in-folder trace dir (memory travels with the harness)
 │   └── forks/<name>/     # experiments on this harness (`hiveloom fork`)
 ├── .env.example          # every env var the spec/hooks reference
-├── pyproject.toml        # PEP 621 deps: hiveloom==<pinned> + hook deps
+├── pyproject.toml        # PEP 621 deps: hiveloom[server]==<pinned> + hook deps
 └── README.md
 ```
 
 The folder is portable and versionable, like a `docker-compose.yml`; it needs the
-runtime (`pip install hiveloom`) wherever it lands. `hiveloom package` bundles it
+runtime (`pip install "hiveloom[server]"`) wherever it lands. `hiveloom package` bundles it
 into `<name>-<version_hash>.zip` (+ optional Dockerfile), excluding `.env` and
 `.hiveloom/`.
 

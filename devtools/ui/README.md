@@ -5,7 +5,7 @@ learning Hiveloom's CLI or specification language. It ships as its own
 distribution, `hiveloom-workbench`, built from this directory.
 
 ```sh
-uv add hiveloom          # the framework your harnesses run on
+uv add "hiveloom[ui]"    # the framework your harnesses run on
 npx hiveloom-workbench   # the inspector — fetched on demand, nothing to install
 ```
 

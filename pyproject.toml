@@ -23,20 +23,13 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "pydantic>=2.6",
-    "pyyaml>=6.0",
-    "typer>=0.27.0",
-    "rich>=13.0",
-    "anthropic>=0.120.1",
-    "anyio>=4.0",
-    "httpx2>=2.9",
-    "mcp>=2.0.0",
-    "python-dotenv>=1.0",
-    "jsonschema>=4.0",
-    "starlette>=1.0",
-    "uvicorn>=0.30",
-    "pyjwt[crypto]>=2.15.1",
-    "cryptography>=42.0",
+    "pydantic>=2.14.2,<3",
+    "pyyaml>=6.0.3,<7",
+    "anthropic>=2.3,<3",
+    "anyio>=4.15.1,<5",
+    "httpx2>=2.16,<3",
+    "python-dotenv>=1.2.4,<2",
+    "jsonschema>=4.26,<5",
 ]
 
 # Rendered as the sidebar links on the PyPI project page. Without these the
@@ -49,16 +42,23 @@ Changelog = "https://github.com/FrancescoMrn/hiveloom/blob/main/CHANGELOG.md"
 Issues = "https://github.com/FrancescoMrn/hiveloom/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
+cli = ["typer>=0.27.3,<0.30", "rich>=15,<16"]
+server = [
+    "hiveloom[cli]",
+    "mcp>=2.3,<3",
+    "starlette>=1.10,<2",
+    "uvicorn>=0.54,<0.56",
+    "pyjwt[crypto]>=2.15.1,<3",
+    "cryptography>=50.0.2,<52",
+]
+ui = ["hiveloom[cli]", "starlette>=1.10,<2", "uvicorn>=0.54,<0.56"]
+dev = ["hiveloom[server,ui]", "pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
 
-# PEP 735 dependency group so bare `uv sync`/`uv run` (no `--extra dev`) puts
-# the developer tooling on the PATH the quality-bar commands spawn from.
-# Additive to the `dev` extra.
 [dependency-groups]
-dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
+dev = ["hiveloom[dev]"]
 
 [project.scripts]
-hiveloom = "hiveloom.cli:app"
+hiveloom = "hiveloom:_main"
 
 [build-system]
 requires = ["hatchling>=1.27"]

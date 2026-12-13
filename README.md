@@ -207,11 +207,27 @@ Sample sizes, scoring code, and caveats are in
 
 ## Install
 
+An embedding host application can install the Python SDK with
+`pip install hiveloom`. The base install includes the standard-library
+`HarnessServer` and leaves out CLI, MCP and web dependencies.
+
+For the quickstart and scripts that call `hiveloom`, change the previous
+bare requirement to the CLI extra and refresh your environment and lockfile.
+
 ```bash
-uv add hiveloom
-# or: uv pip install hiveloom
-# or: pip install hiveloom
+uv add "hiveloom[cli]"
+# or: pip install "hiveloom[cli]"
 ```
+
+| Requirement | What it adds |
+|---|---|
+| `hiveloom[cli]` | CLI commands, including the simple HTTP server (`hiveloom serve`) |
+| `hiveloom[server]` | CLI, control plane, keys, MCP client and server (including harnesses with `mcp_servers`) |
+| `hiveloom[ui]` | CLI and the Python web dependencies for `hiveloom ui` |
+| `hiveloom[server,ui]` | All runtime features for existing deployments |
+
+The workbench frontend stays on npm. For MCP harnesses in the workbench,
+install both `server` and `ui`.
 
 For development:
 
@@ -283,6 +299,7 @@ the spec language — and it is the best way to *read* what a harness actually
 did.
 
 ```bash
+uv add "hiveloom[ui]"
 npx hiveloom-workbench      # workbench http://127.0.0.1:8770
 ```
 
@@ -316,7 +333,7 @@ else. It ships separately on purpose — `hiveloom` is what runs a harness in
 production and stays small for it, so nobody deploying one carries a UI they
 will never open. One `npx` command fetches the interface, its Python API, and
 the launcher that wires them together; it runs against whatever interpreter
-already has hiveloom.
+has the workbench dependencies.
 
 Full tour: [docs/workbench.md](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/workbench.md).
 

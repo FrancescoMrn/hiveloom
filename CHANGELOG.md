@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The base install now provides the Python SDK. Scripts invoking `hiveloom`
+  need `hiveloom[cli]`. Install `hiveloom[server]` for MCP or the control plane,
+  `hiveloom[ui]` for the workbench, or `hiveloom[server,ui]` for all three.
+  Both extras include the CLI. The frontend remains on npm.
+
 ## [1.4.0] - 2026-12-06
 
 The evidence-driven iteration release: start from a problem, make acceptance

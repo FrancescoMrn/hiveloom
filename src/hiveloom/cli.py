@@ -126,6 +126,18 @@ def _fail(message: str, json_output: bool, code: int) -> None:
     raise typer.Exit(code)
 
 
+def _require(extra: str, *modules: str, json_output: bool = False) -> None:
+    from importlib.util import find_spec
+
+    if any(find_spec(module) is None for module in modules):
+        message = f"Install this command with pip install 'hiveloom[{extra}]'"
+        if json_output:
+            _emit_json({"ok": False, "error": message})
+        else:
+            print(message, file=sys.stderr)
+        raise typer.Exit(ExitCode.RUNTIME_ERROR)
+
+
 def _optional_bool(value: str | None, option: str) -> bool | None:
     if value is None:
         return None
@@ -1222,6 +1234,8 @@ def mcp_serve_cmd(
     agent as nothing but "Connection closed".
     """
     from hiveloom import registry as registry_mod
+
+    _require("server", "mcp")
     from hiveloom.serve.mcp import serve_http, serve_stdio
 
     def _die(message: str, code: int) -> None:
@@ -1603,7 +1617,7 @@ def ui(ctx: typer.Context) -> None:
     use for, and something this wheel should not carry for everyone who never
     opens a browser.
 
-    It needs no separate install: ``npx`` fetches and runs it, and it brings its
+    With hiveloom[ui] installed, ``npx`` fetches and runs it, and it brings its
     own API, which it starts against the interpreter that has hiveloom — this
     one. Every argument is passed straight through::
 
@@ -1613,6 +1627,7 @@ def ui(ctx: typer.Context) -> None:
     """
     import shutil
 
+    _require("ui", "starlette", "uvicorn")
     npx = shutil.which("npx")
     if npx is None:
         _console.print(
@@ -3720,6 +3735,8 @@ def control_plane(
     checked once here, before the socket binds — never per request.
     """
     from hiveloom import trust as trust_mod
+
+    _require("server", "starlette", "uvicorn", "jwt", "cryptography", json_output=json_output)
     from hiveloom.serve.app import create_app
 
     with _guard(json_output):
@@ -3782,6 +3799,7 @@ def keys_generate_cmd(
     prints the public key — send that to the harness operator for
     ``keys authorize`` — and its key_id.
     """
+    _require("server", "jwt", "cryptography", json_output=json_output)
     from hiveloom.serve import keys as keys_mod
 
     with _guard(json_output):
@@ -3833,6 +3851,7 @@ def keys_authorize_cmd(
     Idempotent on key_id: re-authorizing an already-known public key
     un-revokes it and replaces its scopes.
     """
+    _require("server", "jwt", "cryptography", json_output=json_output)
     from hiveloom.serve import auth as auth_mod
 
     with _guard(json_output):
@@ -3856,6 +3875,7 @@ def keys_revoke_cmd(
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
     """Revoke a key. The row is kept (not deleted) as an audit trail."""
+    _require("server", "jwt", "cryptography", json_output=json_output)
     from hiveloom.serve import auth as auth_mod
 
     with _guard(json_output):
@@ -3876,6 +3896,7 @@ def keys_list_cmd(
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
 ) -> None:
     """List authorized keys for a harness (revoked rows are kept and shown)."""
+    _require("server", "jwt", "cryptography", json_output=json_output)
     from hiveloom.serve import auth as auth_mod
 
     with _guard(json_output):
@@ -3920,6 +3941,7 @@ def keys_sign_cmd(
     default TTL is short by design — there is no revocation-propagation or
     replay cache, so mint a fresh token whenever you need one.
     """
+    _require("server", "jwt", "cryptography", json_output=json_output)
     from hiveloom.serve import keys as keys_mod
 
     with _guard(json_output):
