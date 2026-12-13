@@ -21,8 +21,14 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+
 from hiveloom.evals import EvalCase, ScorerOutput
+from hiveloom.execution import RunExecutionEnvelope
+from hiveloom.logging.trace import TraceWriter
+from hiveloom.loop.agent_loop import RunResult
 from hiveloom.metrics import RunMetric
+from hiveloom.spec.loader import load_spec
 
 from .contract import Contract, applies, check_deterministic, load_contract
 from .judges import JudgePanel
@@ -179,3 +185,61 @@ def label_outcomes(hive, harness_key: str, contract: Contract, measured: set[str
         labelled += 1
     hive._conn.commit()
     return labelled
+
+
+class HostEvent(BaseModel):
+    type: str = Field(min_length=1)
+    payload: dict[str, JsonValue]
+
+    @field_validator("type")
+    @classmethod
+    def _safe_event(cls, value):
+        if value in ("run_started", "run_finished", "tool_call"):
+            raise ValueError("reserved host event")
+        return value
+
+
+class HostCall(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, JsonValue]
+    name: str = Field(min_length=1)
+
+
+class HostResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    events: list[HostEvent]
+    citations: list[JsonValue]
+    tool_calls: list[HostCall]
+    cost_usd: float = Field(ge=0)
+    passed: bool
+    output: str
+
+    def record(self, manifest, cell, case: EvalCase) -> RunResult:
+        agent = manifest.external_agent
+        redact = load_spec(manifest.harness_path).logging.redact
+        writer = TraceWriter(
+            manifest.trace_root, cell.run_id, agent.key, agent.version,
+            harness_id=agent.key, redact_patterns=redact.patterns,
+            redact_keys=redact.keys, redact_paths=redact.paths,
+        )
+        status = "success" if self.passed else "verify_failed"
+        execution = RunExecutionEnvelope(
+            run_id=cell.run_id, status=status, harness_id=agent.key, harness_name=agent.key,
+            behavior_hash=agent.version, requested_provider=agent.provider,
+            requested_model=agent.id, resolved_provider=agent.provider, resolved_model=agent.id,
+            effective_provider=agent.provider, effective_model=agent.id,
+            cost_usd=self.cost_usd, cost_source="billed", trace_path=cell.trace_path,
+        )
+        result = RunResult(
+            run_id=cell.run_id, status=status, output=self.output, cost_usd=self.cost_usd,
+            trace_path=cell.trace_path, execution=execution,
+            artifacts=[{"kind": "citation", "data": item} for item in self.citations],
+        )
+        writer.emit("run_started", input=case.input)
+        for event in self.events:
+            writer.emit(event.type, **event.payload)
+        for call in self.tool_calls:
+            writer.emit("tool_call", **call.model_dump(mode="json"))
+        writer.emit("run_finished", **result.model_dump(mode="json"))
+        return result

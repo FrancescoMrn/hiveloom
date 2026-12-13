@@ -36,6 +36,7 @@ from hiveloom.logging.journal import read_events
 from hiveloom.logging.trace import TraceRedactor, spec_version_hash
 from hiveloom.loop.agent_loop import RunResult
 from hiveloom.models.capabilities import (
+    IdentityEvidence,
     ModelProbeResult,
     probe_model,
     require_compatible_probe,
@@ -100,6 +101,27 @@ class EvalCell(BaseModel):
     finished_at: str | None = None
 
 
+class ExternalAgent(BaseModel):
+    """Identity declared by an injected executor outside the provider registry."""
+
+    model_config = ConfigDict(frozen=True, str_min_length=1)
+
+    provider: str
+    id: str
+    version: str
+    key: str
+    working_eval: str | None = None
+
+    def evidence(self) -> ModelProbeResult:
+        return ModelProbeResult(
+            requested_provider=self.provider, requested_model=self.id,
+            effective_provider=self.provider, effective_models=[self.id],
+            identity=IdentityEvidence(policy="exact", status="exact", accepted=True,
+                                      accepted_models=[self.id]),
+            capabilities={}, adapter_digest=_digest(self.model_dump()), probed_at=_now(),
+        )
+
+
 class EvalManifest(BaseModel):
     """Atomic local checkpoint for one model/case/repetition matrix."""
 
@@ -119,6 +141,7 @@ class EvalManifest(BaseModel):
     concurrency: int
     infrastructure_retries: int
     model_probe: ModelProbeResult
+    external_agent: ExternalAgent | None = None
     trace_root: str
     # The case ids this run was restricted to, or None for every case. The
     # eval identity stays the whole eval's, so runs over different subsets of
@@ -175,6 +198,8 @@ def _save_manifest(manifest: EvalManifest, lock: threading.Lock) -> None:
         # whole-eval run stays readable by releases that predate the field.
         # A cell's call_models is likewise written only when it was reported.
         exclude: dict[str, Any] = {}
+        if manifest.external_agent is None:
+            exclude["external_agent"] = True
         if manifest.case_ids is None:
             exclude["case_ids"] = True
         unreported = {
@@ -257,7 +282,7 @@ def _build_cells(
     identity: EvalIdentity,
     cases: list[EvalCase],
     repetitions: int,
-    selected: ModelConfig,
+    selected: ModelConfig | ExternalAgent,
 ) -> list[EvalCell]:
     cells: list[EvalCell] = []
     seen_keys: set[str] = set()
@@ -422,7 +447,7 @@ def _score_cell(
                 result,
                 base_dir=Path(manifest.eval_spec_path).parent,
                 hive=hive,
-                harness_key=harness.identity,
+                harness_key=manifest.harness_id if manifest.external_agent else harness.identity,
             )
     else:
         scoring = run_scorers(
@@ -664,6 +689,7 @@ def run_eval(
     infrastructure_retries: int = 0,
     execute_cell: CellExecutor | None = None,
     model_probe: ModelProbeResult | None = None,
+    external_agent: ExternalAgent | None = None,
     approve_trust=None,
     eval_run_id: str | None = None,
     max_cells: int | None = None,
@@ -688,8 +714,16 @@ def run_eval(
         if unknown:
             raise ValueError(f"eval has no case(s) with id: {', '.join(unknown[:5])}")
         cases = [case for case in cases if case.id in wanted]
-    selected = _resolve_model(validated, model_override, provider_override)
-    probe = _probe_for_eval(validated, selected, model_probe)
+    if external_agent is not None:
+        if execute_cell is None or any((model_override, provider_override, model_probe)):
+            raise ValueError("external agents require their own executor and identity")
+        if external_agent.working_eval not in (None, validated.identity.eval_id):
+            raise ValueError("working eval changed since baseline")
+        selected = external_agent
+        probe = external_agent.evidence()
+    else:
+        selected = _resolve_model(validated, model_override, provider_override)
+        probe = _probe_for_eval(validated, selected, model_probe)
     repetition_count = repetitions if repetitions is not None else validated.spec.repetitions
     if repetition_count < 1 or repetition_count > 10_000:
         raise ValueError("eval repetitions must be between 1 and 10000")
@@ -703,7 +737,7 @@ def run_eval(
         eval_run_id=run_id,
         eval_spec_path=str(validated.path),
         harness_path=str(validated.harness_path),
-        harness_id=harness.identity,
+        harness_id=external_agent.key if external_agent else harness.identity,
         eval_identity=validated.identity,
         harness_behavior_hash=spec_version_hash(
             harness, _harness_base(validated.harness_path)
@@ -714,6 +748,7 @@ def run_eval(
         concurrency=concurrency,
         infrastructure_retries=infrastructure_retries,
         model_probe=probe,
+        external_agent=external_agent,
         trace_root=str(root / "traces"),
         case_ids=sorted(case_ids) if case_ids is not None else None,
         cells=_build_cells(
@@ -741,12 +776,17 @@ def resume_eval(
     *,
     execute_cell: CellExecutor | None = None,
     model_probe: ModelProbeResult | None = None,
+    external_agent: ExternalAgent | None = None,
     approve_trust=None,
     max_cells: int | None = None,
     infrastructure_retries: int | None = None,
 ) -> EvalManifest:
     """Resume only unfinished cells after revalidating every content identity."""
     manifest = load_eval_manifest(eval_run_id)
+    if external_agent != manifest.external_agent or (
+        external_agent is not None and (execute_cell is None or model_probe is not None)
+    ):
+        raise ValueError("resume requires the original external agent and executor")
     if infrastructure_retries is not None:
         if type(infrastructure_retries) is not int or not 0 <= infrastructure_retries <= 20:
             raise ValueError("infrastructure retries must be an integer between 0 and 20")
@@ -761,12 +801,11 @@ def resume_eval(
     behavior = spec_version_hash(harness, _harness_base(validated.harness_path))
     if behavior != manifest.harness_behavior_hash:
         raise ValueError("harness behavior changed; refusing resume")
-    selected = _resolve_model(
-        validated,
-        manifest.requested_model,
-        manifest.requested_provider,
-    )
-    probe = _probe_for_eval(validated, selected, model_probe)
+    if external_agent is not None:
+        probe = external_agent.evidence()
+    else:
+        selected = _resolve_model(validated, manifest.requested_model, manifest.requested_provider)
+        probe = _probe_for_eval(validated, selected, model_probe)
     if probe.adapter_digest != manifest.model_probe.adapter_digest:
         raise ValueError("provider adapter changed; refusing to mix eval executions")
     if probe.effective_models != manifest.model_probe.effective_models:

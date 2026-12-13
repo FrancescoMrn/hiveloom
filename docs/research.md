@@ -445,3 +445,81 @@ trust: {kappa: 0.6, agreement: 0.85, min_anchors: 8}
 Findings are already shared across programs: `brief().earlier_programs` tells a
 new director what each finished program on the same harness kept, ruled out,
 and stopped on.
+
+## Research with an external agent
+
+An embedding host application can drive research from Python with its own
+agent loop. Give it a dedicated study directory and a trusted eval containing
+only synthetic working cases. The eval still supplies the dataset, scorers
+and harness redaction settings. Its extensions are trusted Python code.
+Keep candidate sources and sealed cases outside that harness.
+
+```python
+from pathlib import Path
+from hiveloom.research.service import HostResearch
+
+study = HostResearch(Path("study"), Path("working/eval.yaml"), adapter, "v1")
+study.evaluate("v1")
+study.evaluate("v2")
+comparison = study.compare("v2")
+signal = study.signal("v2")
+confirmed = study.finish("v2")
+if confirmed:
+    patch = study.export("v2", approve_code=code_reviewed, approve_prose=text_reviewed)
+```
+
+Implement the `HostAdapter` protocol in `hiveloom.research.execution`.
+
+- Declare `provider` and `model` as strings. The engine records this identity
+  without contacting a provider. Set `effects = "deny"` and block live effects
+  in the agent loop. To allow explicit fixture matches, set `effects = "replay"`
+  and pass `fixtures=ReplayStore(path)` to the study. Use only the supplied
+  `replay(name, arguments)` callback for effects. Propagate a missing fixture
+  as an error. The engine checks this declaration but cannot sandbox host code.
+- Map each policy to its effective dotted path, for example
+  `frozen = dict(access="policy.access", filters="filters", budget="budget", actions="actions", model="model")`.
+  Additional entries freeze more settings. The model path must resolve to
+  the declared model.
+- `snapshot(version)` resolves a known immutable version or raises. Return
+  `config` (effective JSON settings), `changes` (all dotted writes, including
+  parent replacements), and `code` and `prose` (relative file names mapped
+  to complete contents). Supply composed versions the same way. The engine
+  checks declared writes and effective values against the base. It treats
+  source as data. Export returns a unified diff and requires independent
+  approvals for changed code (including the virtual `config.json`) and prose.
+  No approval applies a patch or queues a promotion.
+- `run(case, version, repetition, replay)` receives an `EvalCase` and a zero-based
+  repetition. Return a dictionary like the following. All fields are required.
+  Use empty lists for absent evidence. The engine supplies the run boundaries
+  and emits the tool calls. The verdict determines success, and citations
+  become scorer artifacts. Return only evidence suitable for the journal.
+
+```python
+dict(events=[{"type": "note_written", "payload": {}}],
+     citations=["record-1"], tool_calls=[{"name": "lookup"}],
+     cost_usd=0.01, passed=True, output="Found record 1")
+```
+
+Reopen the same directory with the same adapter contract and call
+`evaluate(version)` to resume a partial matrix, including one paused with
+`max_cells`. Complete the base before evaluating candidates. Use a new study
+for a changed policy, fixture set or working eval.
+
+Calling `finish(finalist)` ends iteration and saves the pair before invoking
+`confirm(base, finalist, key)`. Only the host opens the sealed cases. Return a
+single boolean. The host must durably deduplicate by key and return the same
+verdict if delivery is interrupted. Retry `finish` with the same finalist.
+Once saved, the aggregate is returned locally.
+
+## Schema
+
+```mermaid
+flowchart LR
+    B[Host base] --> W[Evaluate synthetic cases]
+    W --> C[Compare and locate signals]
+    C -->|Host candidate or composition| W
+    C -->|Finish| F[Persist fixed pair]
+    F --> H[Host confirms by study key]
+    H --> V[Aggregate verdict]
+    C -->|Independent approvals| P[Review diff]
+```

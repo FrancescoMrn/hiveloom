@@ -22,6 +22,7 @@ from hiveloom.spec.loader import harness_path, load_spec
 
 from .charter import Charter
 from .engine import Engine
+from .engine import HostResearch as HostResearch
 from .execution import classify
 from .program import Program, init_program, list_programs, program_root
 
