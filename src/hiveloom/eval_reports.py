@@ -339,6 +339,58 @@ def _paired_cost(
     }
 
 
+def _paired_outcomes(
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    case_keys: set[str],
+    baseline_k: int,
+    candidate_k: int,
+) -> dict[str, Any]:
+    k = baseline_k if baseline_k == candidate_k else None
+    rows = {
+        case: {
+            "case_key": case,
+            "both": 0,
+            "baseline_only": 0,
+            "candidate_only": 0,
+            "neither": 0,
+            "absent": max(baseline_k, candidate_k),
+            "incomplete": 0,
+        }
+        for case in sorted(case_keys)
+    }
+    for left, right in pairs:
+        row = rows[left["case_key"]]
+        row["absent"] -= 1
+        a, b = left["success"], right["success"]
+        if a is None or b is None:
+            row["incomplete"] += 1
+        elif a:
+            row["both" if b else "baseline_only"] += 1
+        else:
+            row["candidate_only" if b else "neither"] += 1
+
+    complete = [
+        row for row in rows.values()
+        if k is not None and not row["absent"] and not row["incomplete"]
+    ]
+
+    def rates(side: str) -> dict[str, float | None]:
+        successes = [row["both"] + row[side] for row in complete]
+        return {
+            "mean": _rate(sum(successes), len(complete) * (k or 0)),
+            "pass_k": _rate(sum(count == k for count in successes), len(complete)),
+        }
+
+    return {
+        "k": k,
+        "cases": list(rows.values()),
+        "complete_case_count": len(complete),
+        "excluded_case_count": len(rows) - len(complete),
+        "baseline": rates("baseline_only"),
+        "candidate": rates("candidate_only"),
+    }
+
+
 def compare_evals(
     baseline_id: str, candidate_id: str, *, hive: Hive | None = None
 ) -> dict[str, Any]:
@@ -439,6 +491,12 @@ def compare_evals(
                 "baseline_unmatched": [f"{case}:{rep}" for case, rep in baseline_only],
                 "candidate_unmatched": [f"{case}:{rep}" for case, rep in candidate_only],
             },
+            "paired_outcomes": _paired_outcomes(
+                outcome_pairs,
+                {case for case, _ in baseline_cells} | {case for case, _ in candidate_cells},
+                baseline["eval"]["repetitions"],
+                candidate["eval"]["repetitions"],
+            ),
             "final_success": _paired_delta(outcome_pairs, "success"),
             "latency_ms": _paired_delta(latency_pairs, "duration_value"),
             "cost_usd": _paired_cost(pairs),
@@ -536,6 +594,38 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
             f"{cost['candidate_mean']} | {cost['mean_delta']} | "
             f"{cost['sample_count']} | {cost['missing_value_count']} |"
         )
+    outcomes = comparison["paired_outcomes"]
+    lines += [
+        "",
+        "## Paired outcomes by case",
+        "",
+        "| Case | Both | Baseline only | Candidate only | Neither | Absent | Incomplete |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in outcomes["cases"]:
+        lines.append(
+            f"| {row['case_key']} | {row['both']} | {row['baseline_only']} | "
+            f"{row['candidate_only']} | {row['neither']} | {row['absent']} | "
+            f"{row['incomplete']} |"
+        )
+    lines += [
+        "",
+        f"Complete cases: {outcomes['complete_case_count']}. "
+        f"Excluded: {outcomes['excluded_case_count']}.",
+        "",
+    ]
+    if outcomes["k"] is None:
+        lines.append("Mean and pass^k unavailable: repetition counts differ.")
+    elif outcomes["complete_case_count"]:
+        lines += [
+            f"| Version | Mean success | pass^{outcomes['k']} |",
+            "|---|---:|---:|",
+        ]
+        for side in ("baseline", "candidate"):
+            rates = outcomes[side]
+            lines.append(f"| {side.title()} | {rates['mean']} | {rates['pass_k']} |")
+    else:
+        lines.append("Mean and pass^k unavailable: no complete cases.")
     if comparison["metrics"]:
         lines += [
             "",

@@ -169,10 +169,12 @@ def _completed_result(*, manifest, cell, case, spec) -> RunResult:
     )
 
 
+@pytest.mark.parametrize(("cases", "repetitions"), [(4, 1), (2, 3)])
 def test_interrupted_batch_resumes_only_missing_cells_and_never_rescores(
-    tmp_path: Path,
+    tmp_path: Path, cases: int, repetitions: int,
 ):
-    eval_file, probe = _fixture(tmp_path, case_count=4)
+    eval_file, probe = _fixture(tmp_path, case_count=cases, repetitions=repetitions)
+    total = cases * repetitions
     calls: list[str] = []
 
     def execute(**kwargs):
@@ -196,9 +198,9 @@ def test_interrupted_batch_resumes_only_missing_cells_and_never_rescores(
         model_probe=probe,
     )
     assert completed.status == "completed"
-    assert completed.summary()["completed"] == 4
-    assert len(calls) == 4
-    assert len(set(calls)) == 4
+    assert completed.summary()["completed"] == total
+    assert len(calls) == total
+    assert len(set(calls)) == total
     assert all(call in calls for call in first_calls)
 
     resumed_again = resume_eval(
@@ -207,10 +209,10 @@ def test_interrupted_batch_resumes_only_missing_cells_and_never_rescores(
         model_probe=probe,
     )
     assert resumed_again.status == "completed"
-    assert len(calls) == 4
+    assert len(calls) == total
     with Hive() as hive:
         metrics = hive.list_metrics(load_spec(tmp_path / "harness").identity)
-    assert len(metrics) == 4
+    assert len(metrics) == total
 
 
 def test_resume_rejects_changed_eval_identity(tmp_path: Path):
