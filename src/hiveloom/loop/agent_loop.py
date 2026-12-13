@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -45,9 +46,10 @@ from hiveloom.execution import (
 from hiveloom.guardrails.base import Guardrail, RunState
 from hiveloom.guardrails.builtin import MaxCostGuardrail
 from hiveloom.logging.trace import TraceWriter, harness_snapshot, payload_hash
-from hiveloom.loop.control import RunControl
+from hiveloom.loop.control import RunControl, TurnStopped, current_stream
 from hiveloom.loop.policies import LoopPolicy, StepPolicyHalt, build_policy
 from hiveloom.models.provider import (
+    BudgetHalt,
     ContextOverflowError,
     ModelConfig,
     ModelProvider,
@@ -55,6 +57,7 @@ from hiveloom.models.provider import (
     ProviderError,
     ProviderUnreachable,
     Usage,
+    complete_attempt,
 )
 from hiveloom.models.router import ModelRouter, portable_messages
 from hiveloom.playbooks import PlaybookManager
@@ -397,6 +400,14 @@ class AgentLoop:
 
     # ------------------------------------------------------------------ #
     def run(self) -> RunResult:
+        try:
+            return self._run()
+        except TurnStopped as exc:
+            return self._finish("stopped", reason=str(exc))
+        except BudgetHalt as exc:
+            return self._finish("guardrail_halt", reason=str(exc))
+
+    def _run(self) -> RunResult:
         loop = self._spec.loop
         started = self._trace.emit(
             "run_started",
@@ -933,7 +944,8 @@ class AgentLoop:
                     {"system": system, "messages": messages, "tools": tools}
                 ),
             )
-        response = self._router.provider.complete(
+        response = complete_attempt(
+            self._router.provider,
             system=system,
             messages=messages,
             tools=tools,
@@ -1187,7 +1199,10 @@ class AgentLoop:
         abort: ToolAbort | None = None
         if runnable:
             with ThreadPoolExecutor(max_workers=len(runnable)) as pool:
-                futures = [(i, pool.submit(self._execute_call, call)) for i, call in runnable]
+                futures = [
+                    (i, pool.submit(copy_context().run, self._execute_call, call))
+                    for i, call in runnable
+                ]
                 for i, future in futures:
                     try:
                         executed[i] = future.result()
@@ -1366,8 +1381,13 @@ class AgentLoop:
         """Dispatch one preflighted call (worker-thread safe: trace only)."""
 
         def on_update(progress: str, _call=call) -> None:
+            if stream is not None and stream.control.stop_requested():
+                return
             self._trace.emit("tool_update", id=_call.id, name=_call.name, content=progress)
 
+        stream = current_stream.get()
+        if stream is not None:
+            stream.check()
         run_context = self._run_context()
         result = self._registry.dispatch(
             call,

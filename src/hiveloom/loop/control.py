@@ -4,9 +4,8 @@ A served harness runs each loop on a worker thread; the operator meanwhile may
 want to stop the run, say something the agent should take into account
 ("actually, exclude segment X"), move it onto a different model ("this one is
 going in circles — finish it on Opus"), or put it into a different playbook.
-All of these arrive here and are consumed by the loop at the next turn
-boundary — never mid-model-call and never mid-tool — so the run always stops or
-adjusts at a point where its state is coherent.
+The synchronous loop consumes requests at turn boundaries. A streamed turn
+also cancels pending calls as soon as the operator requests a stop.
 
 Queued steering messages are **addressable**: each carries an id, and an
 operator UI can list, edit, or withdraw one before the loop reaches its next
@@ -20,10 +19,19 @@ Stopping is cooperative and graceful: the run finishes with status
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import itertools
 import threading
+from collections.abc import Callable
+from concurrent.futures import CancelledError, Future
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from hiveloom.models.provider import AttemptBudget
 
 
 class RunControl:
@@ -32,6 +40,7 @@ class RunControl:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._pending: set[Future] = set()
         self._stop_reason = ""
         self._messages: list[dict[str, str]] = []
         self._model_switches: list[dict[str, str | None]] = []
@@ -43,7 +52,10 @@ class RunControl:
     def request_stop(self, reason: str = "") -> None:
         with self._lock:
             self._stop_reason = reason or "stopped by operator"
-        self._stop.set()
+            self._stop.set()
+            pending = list(self._pending)
+        for future in pending:
+            future.cancel()
 
     def send_message(self, content: str) -> str | None:
         """Queue a steering message; the loop injects it before its next model call.
@@ -151,3 +163,76 @@ class RunControl:
         with self._lock:
             drained, self._model_switches = self._model_switches, []
             return drained
+
+
+class TurnStopped(asyncio.CancelledError):
+    """Unwind past tool and hook error handlers to the run boundary."""
+
+
+@dataclass
+class Stream:
+    loop: asyncio.AbstractEventLoop
+    control: RunControl
+    budget: AttemptBudget | None
+    publish: Callable[[Any], None]
+
+    def check(self) -> None:
+        if self.control.stop_requested():
+            raise TurnStopped(self.control.stop_reason)
+
+    def wait(self, future: Future) -> Any:
+        control = self.control
+        with control._lock:
+            stopped = control.stop_requested()
+            control._pending.add(future)
+        try:
+            if stopped:
+                future.cancel()
+            try:
+                result = future.result()
+            except CancelledError as exc:
+                raise TurnStopped(control.stop_reason) from exc
+            self.check()
+            return result
+        finally:
+            with control._lock:
+                control._pending.discard(future)
+
+    def call_model(self, call: Callable[[], Any]) -> Any:
+        # A blocking SDK cannot be interrupted. Detach it on stop and discard its reply.
+        future = Future()
+
+        def run():
+            try:
+                self.check()
+                value = resolve(call())
+            except BaseException as exc:
+                if future.set_running_or_notify_cancel():
+                    future.set_exception(exc)
+            else:
+                if future.set_running_or_notify_cancel():
+                    future.set_result(value)
+
+        threading.Thread(target=copy_context().run, args=(run,), daemon=True).start()
+        return self.wait(future)
+
+
+current_stream: ContextVar[Stream | None] = ContextVar("current_stream", default=None)
+
+
+def resolve(value: Any) -> Any:
+    """Await a provider, tool or hook on the embedding application's loop."""
+    stream = current_stream.get()
+    if stream is None or not inspect.isawaitable(value):
+        return value
+
+    if stream.control.stop_requested():
+        if inspect.iscoroutine(value):
+            value.close()
+        stream.check()
+
+    async def invoke():
+        return await value
+
+    coro = value if inspect.iscoroutine(value) else invoke()
+    return stream.wait(asyncio.run_coroutine_threadsafe(coro, stream.loop))

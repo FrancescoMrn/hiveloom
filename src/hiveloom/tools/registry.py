@@ -179,7 +179,9 @@ class FunctionTool(Tool):
         )
 
     def run(self, **kwargs: Any) -> str | ToolResult:
-        result = self._func(**kwargs)
+        from hiveloom.loop.control import resolve
+
+        result = resolve(self._func(**kwargs))
         if isinstance(result, ToolResult):
             return result
         return result if isinstance(result, str) else str(result)
@@ -391,6 +393,9 @@ class ToolRegistry:
                 result = tool.run_with_updates(kwargs, on_update)
             else:
                 result = tool.run(**kwargs)
+            from hiveloom.loop.control import resolve
+
+            result = resolve(result)
             if isinstance(result, ToolResult):
                 return result
             return ToolResult(content=result)

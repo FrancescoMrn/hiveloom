@@ -42,6 +42,7 @@ from hiveloom.models.provider import (
     ToolCall,
     Usage,
     estimate_tokens,
+    reserve_retry,
     validate_model_params,
 )
 from hiveloom.models.reasoning import (
@@ -367,6 +368,7 @@ class OpenAICompatProvider(ModelProvider):
             # unknown field: ask again without it, and never send it again.
             self._usage_chunk = False
             del payload["stream_options"]
+            reserve_retry()
             data = self._post("/chat/completions", payload)
         response = normalize_openai_response(
             data,
@@ -391,6 +393,8 @@ class OpenAICompatProvider(ModelProvider):
         )
         last_exc: ProviderError | None = None
         for attempt in range(_MAX_RETRIES + 1):
+            if attempt:
+                reserve_retry()
             try:
                 with urlrequest.urlopen(request, timeout=self._timeout) as resp:  # noqa: S310
                     body = (

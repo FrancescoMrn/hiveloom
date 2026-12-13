@@ -367,3 +367,53 @@ result = run_harness("./h", "notes.txt", on_event=lambda e: print(e.type))
 
 `$HIVELOOM_HOME` relocates everything user-level (extensions, models.yaml,
 blueprints, trust.json, the default Hive DB) — useful for tests and CI.
+
+### Streaming a turn with asyncio
+
+An embedding host application can share a budget across concurrent turns.
+Use a fresh control for each turn. The example assumes a contractual ceiling
+of $0.05 per request for one model, including input and output.
+
+```python
+from contextlib import aclosing
+
+from hiveloom.loop.control import RunControl
+from hiveloom.models.provider import AttemptBudget
+from hiveloom.runner import stream_harness
+
+budget = AttemptBudget(1.00, lambda config: 0.05 if config.id == "bounded-model" else None)
+
+async def turn(provider, control: RunControl):
+    events = stream_harness("./h", "notes.txt", provider=provider, control=control, budget=budget)
+    async with aclosing(events):
+        async for event in events:
+            print(event.seq, event.type)
+            if event.type == "run_finished":
+                return event.payload
+```
+
+The iterator yields journal events in write order, including existing redaction
+and logging-level filters. It skips Hive ingestion and post-run evolution.
+Call `control.request_stop()` from another task or thread to receive a
+`stopped` finish. Closing the iterator or cancelling a pending read also
+requests a stop. Use `aclosing` when breaking out early.
+
+Provider `complete`, tools and event hooks may return awaitables. They run
+on the caller's event loop and receive cancellation. A blocking completion
+may continue in a worker. Late replies are discarded. Already started remote
+effects cannot be undone. Keep synchronous tools, setup and teardown short
+because they can delay shutdown.
+
+With `budget`, each model attempt (including compaction and retries) atomically
+reserves the maximum returned for its effective model configuration. Return
+`None` if no maximum is guaranteed. Unknown or insufficient funds halt the
+run. Existing harness guardrails still apply. The balance is process-local.
+Only a reported USD bill or explicit USD conversion releases unused funds.
+Estimates, errors and interrupted attempts leave the full reservation held.
+Inspect `budget.remaining_usd` for spendable funds. A bill above the promised
+maximum halts the run, but the provider has already charged it.
+
+Custom providers must disable hidden SDK retries and call
+`hiveloom.models.provider.reserve_retry()` in the same execution context
+before each additional send. The host guarantee must cover all billable
+work in one attempt. Tool-side spending is outside this model budget.

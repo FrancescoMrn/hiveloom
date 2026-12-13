@@ -290,7 +290,10 @@ def select_peer(
     tools: list[Any] = []
     if screen is not None:
         system, messages, tools = screen(system, messages, tools)
-    response = provider.complete(
+    from hiveloom.models.provider import complete_attempt
+
+    response = complete_attempt(
+        provider,
         system=system,
         messages=messages,
         tools=tools,
