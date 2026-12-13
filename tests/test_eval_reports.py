@@ -11,7 +11,12 @@ from typer.testing import CliRunner
 
 from hiveloom import catalog, construct, ext
 from hiveloom.cli import app
-from hiveloom.eval_reports import build_eval_report, compare_evals, render_report_markdown
+from hiveloom.eval_reports import (
+    build_eval_report,
+    compare_evals,
+    render_comparison_markdown,
+    render_report_markdown,
+)
 from hiveloom.eval_runner import load_eval_manifest, manifest_path, run_eval
 from hiveloom.evals import EvalCase, EvalSpec, ScorerOutput
 from hiveloom.execution import RunExecutionEnvelope, VerificationSummary
@@ -98,7 +103,7 @@ def _files(tmp_path: Path, case_count: int = 2) -> tuple[Path, ModelProbeResult]
     return eval_file, probe
 
 
-def _executor(offset: float, cost_source: str, identity=None):
+def _executor(offset: float, cost_source: str, identity=None, *, failures=None):
     """``identity(cell, case)`` may return envelope fields to override."""
 
     def execute(*, manifest, cell, case, spec):
@@ -107,6 +112,8 @@ def _executor(offset: float, cost_source: str, identity=None):
         value = offset + (case.expected * 0.1) + (cell.repetition * 0.2)
         recovered = cell.repetition == 1
         failed = case.expected == 1 and cell.repetition == 1 and offset == 0.2
+        if failures is not None:
+            failed = (case.expected, cell.repetition) in failures
         status = "verify_failed" if failed else "success"
         verification = VerificationSummary(
             attempts=2 if recovered else 1,
@@ -226,12 +233,81 @@ def test_compare_pairs_cells_and_labels_unmatched_cases(tmp_path: Path):
     assert comparison["pairing"]["matched_count"] == 2
     assert comparison["pairing"]["baseline_unmatched_count"] == 2
     assert comparison["pairing"]["candidate_unmatched_count"] == 0
+    outcomes = comparison["paired_outcomes"]
+    assert outcomes["excluded_case_count"] == 1
+    assert sum(row["absent"] for row in outcomes["cases"]) == 2
     metric = comparison["metrics"][0]
     assert metric["sample_count"] == 2
     assert metric["missing_value_count"] == 0
     assert metric["mean_delta"] == pytest.approx(0.3)
     assert comparison["cost_usd"]["comparable_count"] == 0
     assert comparison["cost_usd"]["incomparable_or_missing_count"] == 2
+
+
+def test_paired_outcomes_use_only_shared_complete_cases(tmp_path: Path):
+    eval_file, probe = _files(tmp_path, case_count=3)
+    baseline = run_eval(
+        eval_file, repetitions=3, model_probe=probe,
+        execute_cell=_executor(0.2, "billed", failures={(0, 2), (1, 0)}),
+    )
+    candidate = run_eval(
+        eval_file, repetitions=3, model_probe=probe,
+        execute_cell=_executor(0.5, "billed", failures={(0, 1), (1, 0)}),
+    )
+    result = compare_evals(baseline.eval_run_id, candidate.eval_run_id)["paired_outcomes"]
+    assert result["k"] == 3
+    assert result["complete_case_count"] == 3
+    assert result["excluded_case_count"] == 0
+    assert result["baseline"] == result["candidate"] == {"mean": 7 / 9, "pass_k": 1 / 3}
+    rows = result["cases"]
+    assert [(r["both"], r["baseline_only"], r["candidate_only"], r["neither"])
+            for r in sorted(rows, key=lambda row: row["both"])] == [
+        (1, 1, 1, 0), (2, 0, 0, 1), (3, 0, 0, 0),
+    ]
+
+
+def test_partial_pairs_do_not_enter_either_rate(tmp_path: Path):
+    eval_file, probe = _files(tmp_path)
+    baseline = run_eval(
+        eval_file, repetitions=3, model_probe=probe,
+        execute_cell=_executor(0.2, "billed", failures={(0, 0), (1, 0)}),
+    )
+    candidate = run_eval(
+        eval_file, repetitions=3, model_probe=probe, max_cells=4,
+        execute_cell=_executor(0.5, "billed"),
+    )
+    comparison = compare_evals(baseline.eval_run_id, candidate.eval_run_id)
+    result = comparison["paired_outcomes"]
+    assert result["complete_case_count"] == result["excluded_case_count"] == 1
+    assert result["baseline"] == {"mean": 2 / 3, "pass_k": 0}
+    assert result["candidate"] == {"mean": 1, "pass_k": 1}
+    partial = result["cases"][1]
+    assert partial["case_key"] == candidate.cells[-1].case_key
+    assert partial["candidate_only"] == 1
+    assert partial["incomplete"] == 2
+    assert partial["absent"] == partial["neither"] == 0
+
+    assert f"| Baseline | {2 / 3} | 0.0 |" in render_comparison_markdown(comparison)
+
+
+def test_single_and_mismatched_repetition_counts(tmp_path: Path):
+    eval_file, probe = _files(tmp_path)
+    single = run_eval(
+        eval_file, repetitions=1, model_probe=probe,
+        execute_cell=_executor(0.2, "billed", failures={(0, 0)}),
+    )
+    same = compare_evals(single.eval_run_id, single.eval_run_id)["paired_outcomes"]
+    assert same["baseline"] == same["candidate"] == {"mean": 0.5, "pass_k": 0.5}
+    repeated = run_eval(
+        eval_file, repetitions=3, model_probe=probe,
+        execute_cell=_executor(0.5, "billed"),
+    )
+    comparison = compare_evals(single.eval_run_id, repeated.eval_run_id)
+    assert "repetition counts differ" in render_comparison_markdown(comparison)
+    mixed = comparison["paired_outcomes"]
+    assert mixed["k"] is None
+    assert mixed["excluded_case_count"] == 2
+    assert mixed["baseline"] == mixed["candidate"] == {"mean": None, "pass_k": None}
 
 
 def test_report_and_compare_cli_emit_canonical_json_and_markdown(tmp_path: Path):
@@ -267,6 +343,9 @@ def test_report_and_compare_cli_emit_canonical_json_and_markdown(tmp_path: Path)
     assert comparison.exit_code == 0
     assert "# Eval comparison:" in comparison.stdout
     assert "Paired cells: 2" in comparison.stdout
+    assert f"| {baseline.cells[0].case_key} | 2 | 0 | 0 | 0 | 0 | 0 |" in comparison.stdout
+    assert "Complete cases: 1. Excluded: 0." in comparison.stdout
+    assert "pass^2" in comparison.stdout
 
 
 def test_eval_manifest_index_rolls_back_an_invalid_replacement(tmp_path: Path):
@@ -435,6 +514,11 @@ def test_pending_and_infrastructure_error_cells_are_not_identity_flagged(tmp_pat
     pending_report = build_eval_report(pending.eval_run_id)
     assert pending_report["cells"]["missing_count"] == 1
     assert pending_report["cells"]["identity_missing_count"] == 0
+    comparison = compare_evals(pending.eval_run_id, errored.eval_run_id)
+    outcomes = comparison["paired_outcomes"]
+    assert outcomes["complete_case_count"] == 0
+    assert outcomes["baseline"] == outcomes["candidate"] == {"mean": None, "pass_k": None}
+    assert "no complete cases" in render_comparison_markdown(comparison)
     errored_report = build_eval_report(errored.eval_run_id)
     assert errored_report["cells"]["missing_count"] == 2
     assert errored_report["cells"]["identity_missing_count"] == 0

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `eval compare` shows paired outcomes by case, missing and incomplete pairs,
+  and mean success alongside pass^k on shared complete cases in JSON and Markdown.
+
 ## [1.4.0] - 2026-12-06
 
 The evidence-driven iteration release: start from a problem, make acceptance

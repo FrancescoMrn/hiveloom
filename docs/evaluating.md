@@ -242,6 +242,27 @@ report mean within-case population standard deviation. Stability is omitted
 when no case has at least two observations. Domain-specific stability metrics,
 such as Jaccard agreement, remain ordinary scorer outputs.
 
+### Paired outcomes by case
+
+In `eval compare`, each row of `paired_outcomes.cases` counts repetition
+slots for one hashed `case_key`. A completed run succeeds when its
+`run_status` is `success`. The four counts are `both`, `baseline_only`,
+`candidate_only`, and `neither`. A slot is `absent` if either cell is
+missing, or `incomplete` if both exist but either lacks a completed outcome.
+The table spans the larger of the two planned repetition counts.
+
+For each version, `paired_outcomes` gives two rates on the same
+`complete_case_count` cases with all `k` planned outcomes on both sides.
+`mean` divides successes by `k * complete_case_count`. `pass_k` (pass^k)
+divides cases that succeeded every time by `complete_case_count`. For
+example, two cases with 3/3 and 1/3 successes yield a mean of 4/6 and
+pass^3 of 1/2. At k=1 the rates coincide.
+
+Cases missing any pair still contribute available pairs to `final_success`
+and appear in `excluded_case_count`. Both rates are null if no cases qualify.
+Different repetition plans have no common k, so `k` is null and all cases
+are excluded. Resume incomplete runs with `eval resume` and compare again.
+
 ## Identity and privacy
 
 Every validated eval has four receipts:
