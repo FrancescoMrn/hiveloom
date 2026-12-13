@@ -22,10 +22,16 @@ one does not start.
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from difflib import unified_diff
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Protocol
 
+from pydantic import BaseModel, ConfigDict, JsonValue, model_validator
+
+from hiveloom.evals import EvalCase
 from hiveloom.spec.schema import BuiltinToolRef, CodeToolRef, HarnessSpec
 from hiveloom.tools.registry import Tool, ToolError, ToolRegistry, ToolResult
 
@@ -239,3 +245,65 @@ class ResearchToolPolicy:
                     registry.unregister(name)
                     continue
                 registry.register(ReplayTool(original, self._store), active=name in active)
+
+
+class HostAdapter(Protocol):
+    """Trusted host boundary. Only replay may supply effects during a run."""
+
+    effects: Literal["deny", "replay"]
+    provider: str
+    model: str
+    frozen: dict[str, str]
+
+    def snapshot(self, version: str) -> dict[str, Any]: ...
+
+    def run(self, case: EvalCase, version: str, repetition: int,
+            replay: Callable[[str, dict], dict]) -> dict[str, Any]: ...
+
+    def confirm(self, base: str, finalist: str, key: str) -> bool: ...
+
+
+class HostSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    config: dict[str, JsonValue]
+    changes: list[str]
+    code: dict[str, str]
+    prose: dict[str, str]
+
+    @model_validator(mode="after")
+    def check_files(self):
+        if self.code.keys() & self.prose.keys():
+            raise ValueError("ambiguous code and prose")
+        for path in self.code.keys() | self.prose.keys():
+            if (not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", path)
+                    or set(path.split("/")) & {".", "..", ".git"} or path == "config.json"):
+                raise ValueError("invalid review path")
+        return self
+
+    def files(self) -> dict[str, str]:
+        return {**self.code, **self.prose,
+                "config.json": json.dumps(self.config, indent=2, sort_keys=True) + "\n"}
+
+
+def review_patch(base: HostSnapshot, proposal: HostSnapshot, *,
+                 approve_code: bool, approve_prose: bool) -> str:
+    """Render inert snapshots, including configuration as code."""
+    before, after = base.files(), proposal.files()
+    lines = []
+    for path in sorted(before.keys() | after.keys()):
+        if before.get(path) == after.get(path):
+            continue
+        if path in base.prose or path in proposal.prose:
+            if approve_prose is not True:
+                raise ValueError("prose approval required")
+        if path == "config.json" or path in base.code or path in proposal.code:
+            if approve_code is not True:
+                raise ValueError("code approval required")
+        for line in unified_diff(
+            before.get(path, "").splitlines(True), after.get(path, "").splitlines(True),
+            f"a/{path}" if path in before else "/dev/null",
+            f"b/{path}" if path in after else "/dev/null",
+        ):
+            lines.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    return "".join(lines)

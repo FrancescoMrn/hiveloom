@@ -16,8 +16,11 @@ harness — reaches the program only through the typed tools of
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,7 +29,16 @@ import yaml
 
 from hiveloom import runner
 from hiveloom.errors import SpecError
-from hiveloom.eval_runner import case_key_for, resume_eval, run_eval
+from hiveloom.eval_reports import compare_evals
+from hiveloom.eval_runner import (
+    ExternalAgent,
+    case_key_for,
+    load_eval_manifest,
+    manifest_path,
+    new_eval_run_id,
+    resume_eval,
+    run_eval,
+)
 from hiveloom.evals import case_model_input
 from hiveloom.evolve import stats
 from hiveloom.evolve.assess import (
@@ -36,14 +48,24 @@ from hiveloom.evolve.assess import (
     _rate_indicator,
     assess_evolution,
 )
-from hiveloom.evolve.evolver import MutationProposal, apply_proposal, gate
+from hiveloom.evolve.evolver import MutationProposal, apply_proposal, check_frozen_config, gate
+from hiveloom.evolve.evolver import dotted_value as _at
 from hiveloom.evolve.signal import locate_signal
 from hiveloom.logging.hive import Hive
-from hiveloom.spec.loader import dump_spec, load_spec, spec_to_dict
+from hiveloom.spec.loader import atomic_write_text, dump_spec, load_spec, spec_to_dict
 from hiveloom.spec.schema import HarnessSpec
 
 from .concepts import ConceptsEngine, FrameTools
-from .execution import ResearchToolPolicy, resolve
+from .evaluation import HostResult
+from .execution import (
+    HostAdapter,
+    HostSnapshot,
+    ReplayStore,
+    ResearchToolPolicy,
+    resolve,
+    review_patch,
+)
+from .ledger import exclusive
 from .planning import CostModel, decide_look, look_sizes, power_plan
 from .program import Program, _covered
 
@@ -1569,18 +1591,6 @@ def _run_example(hive: Hive, run: dict[str, Any]) -> dict[str, Any]:
 _CONFLICT = object()
 
 
-def _at(raw: dict[str, Any], path: str) -> Any:
-    node: Any = raw
-    for part in path.split("."):
-        if isinstance(node, list) and part.isdigit() and int(part) < len(node):
-            node = node[int(part)]
-        elif isinstance(node, dict) and part in node:
-            node = node[part]
-        else:
-            return None
-    return node
-
-
 def _rebase(change: dict[str, Any], base: dict[str, Any], incumbent: dict[str, Any]) -> Any:
     """The change's value re-expressed on top of the incumbent, or _CONFLICT."""
     path, value = change["path"], change["value"]
@@ -1736,3 +1746,146 @@ def _short_diff(before, after) -> str:
 
 def load_program_yaml(path: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+class HostResearch:
+    """A host supplies every version, including compositions, and owns the sealed set."""
+
+    def __init__(self, root: Path, evaluation: Path, host: HostAdapter, base: str, *,
+                 fixtures: ReplayStore | None = None):
+        self.root = root
+        self.evaluation = evaluation.resolve()
+        self.host = host
+        self.base = base
+        self.fixtures = fixtures
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.path = root / "host.json"
+        with self._locked() as state:
+            self.key = state["key"]
+
+    @contextmanager
+    def _locked(self):
+        with (self.root / ".lock").open("a+") as handle, exclusive(handle):
+            if getattr(self.host, "effects", None) not in ("deny", "replay"):
+                raise ValueError("host must deny effects or guarantee fixture replay only")
+            frozen = self.host.frozen
+            required = {"access", "filters", "budget", "actions", "model"}
+            if not required <= frozen.keys() or any(
+                not isinstance(p, str) or not all(p.split(".")) for p in frozen.values()
+            ):
+                raise ValueError("incomplete frozen policy")
+            replay_digest = None
+            if self.host.effects == "replay" and self.fixtures is not None:
+                with self.fixtures.path.open("rb") as stream:
+                    replay_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            policy = dict(fixtures=replay_digest, base=self.base, evaluation=str(self.evaluation),
+                          frozen=frozen,
+                          effects=self.host.effects, provider=self.host.provider,
+                          model=self.host.model)
+            if self.path.exists():
+                state = json.loads(self.path.read_text(encoding="utf-8"))
+                if policy != state["policy"]:
+                    raise ValueError("host policy changed")
+            else:
+                state = dict(policy=policy, key=f"host-{uuid.uuid4().hex}", versions={})
+                self._snapshot(state, self.base)
+                self._save(state)
+            yield state
+
+    def _save(self, state):
+        atomic_write_text(self.path, json.dumps(state, sort_keys=True))
+
+    def _snapshot(self, state, version):
+        snapshot = HostSnapshot.model_validate(self.host.snapshot(version))
+        base = snapshot if version == self.base else self._snapshot(state, self.base)
+        check_frozen_config(base.config, snapshot.config, snapshot.changes,
+                            set(self.host.frozen.values()))
+        if _at(base.config, self.host.frozen["model"]) != self.host.model:
+            raise ValueError("frozen model differs from declared identity")
+        encoded = json.dumps(snapshot.model_dump(), sort_keys=True).encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+        entry = state["versions"].setdefault(version, {"digest": digest})
+        if entry["digest"] != digest:
+            raise ValueError("host version changed")
+        return snapshot
+
+    def _replay(self, name, arguments):
+        if self.host.effects != "replay" or self.fixtures is None:
+            raise ValueError("no replay fixture authorized")
+        record = self.fixtures.lookup(name, arguments)
+        if record is None:
+            raise ValueError("missing replay fixture")
+        return dict(record)
+
+    def _execute_cell(self, *, manifest, cell, case, spec):
+        state = json.loads(self.path.read_text(encoding="utf-8"))
+        self._snapshot(state, manifest.external_agent.version)
+        raw = self.host.run(case.model_copy(deep=True), manifest.external_agent.version,
+                            cell.repetition, self._replay)
+        return HostResult.model_validate(raw).record(manifest, cell, case)
+
+    def evaluate(self, version: str, *, max_cells: int | None = None):
+        with self._locked() as state:
+            if "finalist" in state:
+                raise ValueError("research is closed")
+            working = None
+            if version != self.base:
+                baseline = self._completed(state, self.base)
+                working = baseline.eval_identity.eval_id
+            self._snapshot(state, version)
+            entry = state["versions"][version]
+            agent = ExternalAgent(provider=self.host.provider, id=self.host.model,
+                                  version=version, key=self.key, working_eval=working)
+            if "eval" not in entry:
+                entry["eval"] = new_eval_run_id()
+                self._save(state)
+            run_id = entry["eval"]
+            options = dict(external_agent=agent, execute_cell=self._execute_cell,
+                           max_cells=max_cells)
+            if manifest_path(run_id).exists():
+                result = resume_eval(run_id, **options)
+            else:
+                result = run_eval(self.evaluation, eval_run_id=run_id, **options)
+            for cell in result.cells:
+                if cell.error_phase:
+                    raise ValueError(f"incomplete host evaluation: {cell.error}")
+            return result
+
+    def _completed(self, state, version):
+        run_id = state["versions"].get(version, {}).get("eval")
+        manifest = load_eval_manifest(run_id) if run_id else None
+        if not manifest or manifest.status != "completed" or not manifest.cells:
+            raise ValueError("version has no complete evaluation")
+        return manifest
+
+    def compare(self, version: str):
+        with self._locked() as state:
+            return compare_evals(self._completed(state, self.base).eval_run_id,
+                                 self._completed(state, version).eval_run_id)
+
+    def signal(self, version: str):
+        with self._locked() as state, Hive() as hive:
+            self._completed(state, version)
+            return locate_signal(hive, self.key, version=version)
+
+    def export(self, version: str, *, approve_code=False, approve_prose=False) -> str:
+        with self._locked() as state:
+            self._completed(state, version)
+            return review_patch(self._snapshot(state, self.base), self._snapshot(state, version),
+                                approve_code=approve_code, approve_prose=approve_prose)
+
+    def finish(self, finalist: str) -> bool:
+        with self._locked() as state:
+            if finalist == self.base or state.get("finalist", finalist) != finalist:
+                raise ValueError("invalid or changed finalist")
+            if "confirmed" not in state:
+                self._completed(state, finalist)
+                self._snapshot(state, finalist)
+                state["finalist"] = finalist
+                self._save(state)
+                result = self.host.confirm(self.base, finalist, self.key)
+                if type(result) is not bool:
+                    raise ValueError("expected an aggregate verdict")
+                state["confirmed"] = result
+                self._save(state)
+            return state["confirmed"]

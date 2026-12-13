@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An embedding host application can evaluate its own agent versions through
+  `HostResearch`, compare synthetic runs, export review diffs and confirm a
+  fixed pair on cases held by the host. See [research](docs/research.md#research-with-an-external-agent).
+
 ## [1.4.0] - 2026-12-06
 
 The evidence-driven iteration release: start from a problem, make acceptance

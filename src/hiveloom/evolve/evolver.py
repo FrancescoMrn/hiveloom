@@ -568,6 +568,43 @@ def touches_frozen(path: str, patterns: set[str]) -> bool:
     return False
 
 
+def dotted_value(raw: dict[str, Any], path: str, default: Any = None) -> Any:
+    node: Any = raw
+    for part in path.split("."):
+        if isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        elif isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return default
+    return node
+
+
+def check_frozen_config(
+    base: dict[str, Any], effective: dict[str, Any], changes: list[str], required: set[str]
+) -> None:
+    """Check declared writes and the host's resolved values independently."""
+    frozen = required | set(ALWAYS_FROZEN)
+    for path in changes:
+        if not all(path.split(".")) or touches_frozen(path, frozen):
+            raise ValueError(f"proposal touches a frozen or invalid path: {path}")
+
+    missing = object()
+
+    def value(config, path):
+        node = dotted_value(config, path, missing)
+        if node is missing:
+            if path in required:
+                raise ValueError(f"missing frozen setting: {path}")
+            return None
+        # JSON distinguishes a missing setting, null, false and zero.
+        return json.dumps(node, sort_keys=True, allow_nan=False)
+
+    for path in frozen:
+        if value(base, path) != value(effective, path):
+            raise ValueError(f"frozen setting changed: {path}")
+
+
 def gate(spec: HarnessSpec, proposal: MutationProposal) -> GateResult:
     """Split proposed YAML changes into accepted and rejected.
 
