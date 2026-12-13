@@ -2,7 +2,7 @@
 
 A harness is a self-contained folder (`harness.yaml` + hooks + `.hiveloom/traces/`).
 Like a `docker-compose.yml`, it is portable and versionable but needs the engine
-(`pip install hiveloom`) wherever it lands. This document describes the loop that
+(`pip install "hiveloom[server]"`) wherever it lands. This document describes the loop that
 lets you **deploy a harness anywhere and still improve it over time.**
 
 ## Two properties make the loop work

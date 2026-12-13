@@ -8,7 +8,7 @@ history, its pending improvement proposals — is one click away, beside a
 conversation with an agent that can act on all of it.
 
 ```sh
-uv add hiveloom          # the framework your harnesses run on
+uv add "hiveloom[ui]"    # the framework your harnesses run on
 npx hiveloom-workbench   # the inspector — fetched on demand, nothing to install
 ```
 

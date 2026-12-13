@@ -191,7 +191,7 @@ def package_harness(
     dockerfile_written = False
     embedded_runtime: str | None = None
     if docker:
-        runtime_install = f"RUN pip install --no-cache-dir hiveloom=={__version__}"
+        runtime_install = f"RUN pip install --no-cache-dir hiveloom[server]=={__version__}"
         if runtime_wheel is not None:
             wheel = Path(runtime_wheel).resolve()
             if not wheel.is_file() or wheel.suffix != ".whl":
@@ -206,7 +206,7 @@ def package_harness(
             embedded_runtime = f"runtime/{wheel.name}"
             runtime_install = (
                 f"COPY {embedded_runtime} /tmp/{wheel.name}\n"
-                f"RUN pip install --no-cache-dir /tmp/{wheel.name}"
+                f"RUN pip install --no-cache-dir /tmp/{wheel.name}[server]"
             )
         template = _DOCKERFILE_SERVE if serve else _DOCKERFILE
         atomic_write_text(base / "Dockerfile", template.format(runtime_install=runtime_install))

@@ -13,10 +13,36 @@ jobs:
   pip-audit:
     name: Audit locked dependencies
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - name: Export locked runtime dependencies
-        run: uv export --locked --no-dev --no-emit-project --no-hashes -o requirements.txt
-      - name: Audit against known vulnerability databases
-        run: uvx pip-audit --no-deps -r requirements.txt
+      - run: uv export --locked --all-extras --no-emit-project -o requirements.txt
+      - run: uvx pip-audit --strict --no-deps --disable-pip -r requirements.txt
+
+  wheel:
+    name: Audit wheel (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [base, cli, server, ui, "cli,server,ui", dev]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Resolve and check the published dependency ranges
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          uv build --wheel
+          uv venv
+          wheel=$(ls dist/*.whl)
+          if [ "$PROFILE" != base ]; then wheel="$wheel[$PROFILE]"; fi
+          uv pip install "$wheel"
+          uv pip check
+          .venv/bin/python scripts/check_install.py "$PROFILE"
+      - name: Audit the installed packages
+        run: |
+          site=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          uvx pip-audit --strict --path "$site"

@@ -122,3 +122,25 @@ def __dir__() -> list[str]:
 
 
 __all__ = ["HarnessSpec", "__version__", *sorted(_SDK)]
+
+
+def _main() -> None:
+    """Keep the console entry point useful on an SDK-only installation."""
+    import sys
+    from importlib.util import find_spec
+
+    if find_spec("typer") is None or find_spec("rich") is None:
+        from hiveloom.errors import ExitCode
+
+        message = "Install the CLI with pip install 'hiveloom[cli]'"
+        if "--json" in sys.argv:
+            import json
+
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(message, file=sys.stderr)
+        sys.exit(ExitCode.RUNTIME_ERROR)
+
+    from hiveloom.cli import app
+
+    app()

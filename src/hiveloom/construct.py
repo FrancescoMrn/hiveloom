@@ -251,14 +251,14 @@ _PYPROJECT_TEMPLATE = """\
 # the runtime that executes it, plus anything its tools, validators and
 # extensions import.
 #
-#     uv sync                        # or: pip install hiveloom=={version}
+#     uv sync                        # or: pip install "hiveloom[server]=={version}"
 [project]
 name = "{project_name}"
 version = "0.1.0"
 description = "{description}"
 requires-python = "{requires_python}"
 dependencies = [
-    "hiveloom=={version}",
+    "hiveloom[server]=={version}",
 ]
 
 # Not a library: nothing here is built or installed, only the pins resolved.
@@ -273,7 +273,7 @@ _README_TEMPLATE = """# {name}
 ## What this is
 
 A self-contained **hiveloom** harness. The folder is the harness; the runtime
-(`pip install hiveloom`) executes it.
+(`pip install "hiveloom[server]"`) executes it.
 
 ## Run
 

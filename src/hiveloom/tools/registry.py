@@ -588,7 +588,11 @@ def build_registry(
             )
 
     if spec.mcp_servers:
-        from hiveloom.tools.mcp import McpBridge, connect_mcp_server  # local import to avoid cycles
+        from importlib.util import find_spec
+
+        if find_spec("mcp") is None:
+            raise ToolError("MCP requires pip install 'hiveloom[server]'")
+        from hiveloom.tools.mcp import McpBridge, connect_mcp_server
 
         bridge = McpBridge()
         registry.add_closer(bridge.close)

@@ -36,7 +36,7 @@ def test_init_pins_the_runtime_in_pyproject(tmp_path: Path):
     # A harness name is free text; a distribution name is not.
     assert data["project"]["name"] == "my-harness"
     assert data["project"]["description"] == 'A "quoted" task. Two lines.'
-    assert data["project"]["dependencies"] == [f"hiveloom=={hiveloom_version}"]
+    assert data["project"]["dependencies"] == [f"hiveloom[server]=={hiveloom_version}"]
     # The folder is not a package: nothing is built, only the pins resolved.
     assert data["tool"]["uv"]["package"] is False
 

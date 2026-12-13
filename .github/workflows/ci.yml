@@ -184,7 +184,7 @@ jobs:
       - name: Smoke-test the wheel in a clean environment
         run: |
           WHEEL=$(ls dist/*.whl)
-          uv run --isolated --no-project --with "$WHEEL" -- hiveloom --help
+          uv run --isolated --no-project --with "${WHEEL}[cli]" -- hiveloom --help
           uv run --isolated --no-project --with "$WHEEL" -- python -c \
             "import hiveloom; print('imported hiveloom', hiveloom.__version__)"
       - name: Drive the installed wheel through the demo harnesses end to end
@@ -256,7 +256,7 @@ jobs:
             unzip -l "$WHEEL" | grep -q "$doc" || {
               echo "::error::$doc missing from the wheel"; exit 1; }
           done
-          TOPICS=$(uv run --isolated --no-project --with "$WHEEL" -- hiveloom guide --list --json)
+          TOPICS=$(uv run --isolated --no-project --with "${WHEEL}[cli]" -- hiveloom guide --list --json)
           for topic in agents all build run evolve extend ship; do
             echo "$TOPICS" | grep -q "\"name\": \"$topic\"" || {
               echo "::error::guide topic '$topic' missing from the installed wheel"; exit 1; }

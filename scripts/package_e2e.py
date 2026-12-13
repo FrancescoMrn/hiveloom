@@ -89,7 +89,7 @@ class Hiveloom:
         self.env.pop("VIRTUAL_ENV", None)
 
     def raw(self, *args: str, cwd: Path | None = None, timeout: int = 900):
-        command = ["uv", "run", "--isolated", "--no-project", "--with", str(self.wheel),
+        command = ["uv", "run", "--isolated", "--no-project", "--with", f"{self.wheel}[server]",
                    "--", *args]
         return subprocess.run(command, cwd=cwd, env=self.env, capture_output=True,
                               text=True, timeout=timeout)

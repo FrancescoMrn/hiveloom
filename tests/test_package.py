@@ -79,7 +79,7 @@ def test_package_docker_emits_dockerfile(tmp_path: Path):
     assert "packme/.dockerignore" in _names(result["zip_path"])
     dockerfile = (harness / "Dockerfile").read_text()
     dockerignore = (harness / ".dockerignore").read_text()
-    assert "pip install --no-cache-dir hiveloom==" in dockerfile
+    assert "pip install --no-cache-dir hiveloom[server]==" in dockerfile
     assert 'ENTRYPOINT ["hiveloom", "run", ".", "--json"]' in dockerfile
     assert ".env" in dockerignore
     assert ".hiveloom/" in dockerignore
@@ -112,7 +112,7 @@ def test_package_docker_embeds_runtime_wheel(tmp_path: Path):
     assert f"packme/runtime/{wheel.name}" in _names(result["zip_path"])
     dockerfile = (harness / "Dockerfile").read_text()
     assert f"COPY runtime/{wheel.name} /tmp/{wheel.name}" in dockerfile
-    assert f"pip install --no-cache-dir /tmp/{wheel.name}" in dockerfile
+    assert f"pip install --no-cache-dir /tmp/{wheel.name}[server]" in dockerfile
 
 
 def test_package_runtime_wheel_requires_docker(tmp_path: Path):

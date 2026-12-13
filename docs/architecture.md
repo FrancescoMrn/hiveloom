@@ -304,7 +304,7 @@ model → collect in-folder traces → evolve deliberately on a dev/CI box → r
 - **Schema is the single source of truth.** The JSON schema, annotated template,
   `explain`, and the generator meta-prompt are all derived from `spec/schema.py`.
 - **The folder is the harness, not the runtime.** A harness is portable and
-  versionable; `pip install hiveloom` (plus any packs named in `hiveloom.lock`)
+  versionable; `pip install "hiveloom[server]"` (plus any packs named in `hiveloom.lock`)
   provides the engine wherever it lands.
 - **Catalog-as-truth, and the catalog is open.** Nothing runnable exists that
   `hiveloom catalog` can't show; extensions register entries through

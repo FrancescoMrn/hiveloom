@@ -14,7 +14,7 @@
  * in JavaScript would mean two implementations of the safety rules that decide
  * whether foreign code runs. So the API stays Python, ships inside this package
  * as `server.py`, and is spawned against the interpreter that already has
- * `hiveloom` installed — the one the user made with `uv add hiveloom`.
+ * `hiveloom` installed — the one the user made with `uv add "hiveloom[ui]"`.
  *
  * Why this proxies rather than pointing the browser at the API directly. The
  * frontend calls its API with relative paths, on purpose: one origin means no
@@ -68,7 +68,7 @@ const HELP = `hiveloom-workbench ${VERSION}
 
 The API runs as a Python process and needs hiveloom importable:
 
-  uv add hiveloom        # or: pip install hiveloom
+  uv add "hiveloom[ui]"        # or: pip install "hiveloom[ui]"
 `
 
 function parseArgs(argv) {
@@ -108,7 +108,7 @@ function fail(message, hint) {
  *
  * Order is deliberate: an explicit choice, then the environment the user is
  * standing in, then their project's own. `uv run` is tried against the working
- * directory because `uv add hiveloom` is the documented way in, and it puts
+ * directory because `uv add "hiveloom[ui]"` is the documented way in, and it puts
  * hiveloom in a project venv that is not on PATH — detecting only `python3`
  * would miss exactly the setup the docs tell people to create.
  */
@@ -130,7 +130,7 @@ function findPython(explicit) {
     // Last resort and the reason a user with no Python project still gets a
     // working workbench: uv fetches an interpreter and hiveloom on demand,
     // into its own cache rather than into anything of theirs.
-    candidates.push({ command: 'uv', args: ['run', '--quiet', '--with', `hiveloom>=${MIN_HIVELOOM}`, 'python'] })
+    candidates.push({ command: 'uv', args: ['run', '--quiet', '--with', `hiveloom[ui]>=${MIN_HIVELOOM}`, 'python'] })
   }
 
   for (const candidate of candidates) {
@@ -147,7 +147,7 @@ function findPython(explicit) {
 /** The oldest hiveloom this workbench runs against; server.py checks it too. */
 const MIN_HIVELOOM = '1.3.0'
 const PROBE =
-  'import re, sys, hiveloom\n' +
+  'import re, sys, hiveloom, starlette, uvicorn\n' +
   'found = tuple(int(p) for p in re.findall(r"\\d+", hiveloom.__version__)[:3])\n' +
   `sys.exit(0 if found >= (${MIN_HIVELOOM.split('.').join(', ')}) else 3)`
 
@@ -261,7 +261,7 @@ async function main() {
         '  The workbench runs harnesses through hiveloom itself, so it needs it\n' +
         '  importable. In your project:\n' +
         '\n' +
-        '      uv add hiveloom          # or: pip install hiveloom\n' +
+        '      uv add "hiveloom[ui]"          # or: pip install "hiveloom[ui]"\n' +
         '\n' +
         '  Then run this again from the same directory, or point at an\n' +
         '  interpreter directly: npx hiveloom-workbench --python /path/to/python',
