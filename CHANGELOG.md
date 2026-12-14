@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An embedding host application can replace local journals with filtered,
+  metadata-only events by default, with expiry and subject deletion.
+
 ## [1.4.0] - 2026-12-06
 
 The evidence-driven iteration release: start from a problem, make acceptance

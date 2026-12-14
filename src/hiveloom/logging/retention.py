@@ -10,21 +10,92 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from hiveloom.errors import SpecError
 
 if TYPE_CHECKING:
     from hiveloom.logging.hive import Hive
+    from hiveloom.logging.trace import TraceEvent
     from hiveloom.spec.schema import RetentionConfig
 
 TRACE_ROOT_MARKER = ".hiveloom-trace-root"
 _MARKER_CONTENT = "hiveloom-trace-root-v1\n"
 _FIRST_EVENT_LIMIT = 1024 * 1024
+
+
+class EventArchive(Protocol):
+    """Host operations must include indexes and fence queued writes at commit."""
+
+    def write(self, subject: uuid.UUID, expires_at: datetime, event: dict[str, Any]) -> None:
+        """Commit only if unexpired and the subject has not been forgotten."""
+        ...
+
+    def forget(self, subject: uuid.UUID) -> None:
+        """Revoke this identifier and erase its events and indexes idempotently."""
+        ...
+
+    def cleanup(self, now: datetime) -> None:
+        """Erase events and index entries expiring at or before now."""
+        ...
+
+
+@dataclass(frozen=True)
+class HostPersistence:
+    """Share one binding across a subject's runs. Schedule cleanup independently."""
+
+    archive: EventArchive
+    subject: uuid.UUID
+    ttl: timedelta
+    filter_event: Callable[[dict[str, Any]], dict[str, Any] | None]
+    allow_results: bool = False
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _forgotten: threading.Event = field(default_factory=threading.Event, init=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.subject, uuid.UUID) or self.subject.version != 4:
+            raise ValueError("subject must be an opaque UUID4")
+        if self.ttl <= timedelta(0):
+            raise ValueError("ttl must be positive")
+
+    def persist(self, event: TraceEvent) -> None:
+        record = {
+            "run_id": event.run_id,
+            "seq": event.seq,
+            "timestamp": event.timestamp,
+            "type": event.type,
+        }
+        if (
+            self.allow_results is True
+            and event.type == "tool_result"
+            and event.payload.get("is_error") is False
+            and isinstance(event.payload.get("content"), str)
+        ):
+            record["content"] = event.payload["content"]
+        expires_at = self.clock() + self.ttl
+        try:
+            filtered = self.filter_event(record)
+        except Exception:  # noqa: BLE001 - filter errors can themselves contain private data
+            return
+        if isinstance(filtered, dict):
+            with self._lock:
+                if not self._forgotten.is_set() and self.clock() < expires_at:
+                    self.archive.write(self.subject, expires_at, filtered)
+
+    def forget(self) -> None:
+        with self._lock:
+            self._forgotten.set()
+            self.archive.forget(self.subject)
+
+    def cleanup(self) -> None:
+        self.archive.cleanup(self.clock())
 
 
 def _safe_root(trace_root: str | Path) -> Path:

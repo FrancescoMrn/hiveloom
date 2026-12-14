@@ -1,6 +1,6 @@
 # The run journal, forks, and model swaps
 
-Every run writes an append-only JSONL **journal** into the harness's
+By default, each run writes an append-only JSONL **journal** into the harness's
 `.hiveloom/traces/`. From 1.0.0 that journal is progressive, self-describing,
 and tamper-evident — complete enough to read a run back turn by turn, and
 complete enough to **re-enter it** at any model call and continue from there
@@ -18,6 +18,48 @@ hiveloom fork <run_id> --at 42 --name probe
 hiveloom run <harness>/.hiveloom/forks/probe --resume
 hiveloom lineage <run_id>                  # the fork tree and its divergence points
 ```
+
+## Host-managed event storage
+
+An embedding host application can replace local journaling for a run.
+Implement `EventArchive` from `hiveloom.logging.retention` and share one
+`HostPersistence` per subject across runs.
+
+```python
+from datetime import timedelta
+from uuid import uuid4
+
+from hiveloom.logging.retention import HostPersistence
+from hiveloom.runner import run_harness
+
+subject = uuid4()  # Keep the identity mapping in the application.
+events = HostPersistence(archive, subject, timedelta(days=7), filter_event=dict)
+result = run_harness(harness, task, persistence=events)
+```
+
+The filter receives only `run_id`, `seq`, `timestamp` and `type`. Keep any
+caller-supplied run IDs opaque. Set `allow_results=True` only with permission
+to include successful `tool_result` text as `content`, after harness redaction.
+Errors, snapshots, artifacts and conversation bodies stay out of the record.
+Replace `dict` with a synchronous filter to scrub or omit fields. Only its
+returned dictionary is written. Returning `None` or raising drops that event.
+Archive errors propagate. Keep callbacks short and avoid reentering the writer.
+
+- `write(subject, expires_at, event)` receives a UUID4 and a UTC deadline.
+  Exclude expired rows from reads. Schedule `events.cleanup()` on a host timer
+  even during idle periods. It calls `archive.cleanup(now)` for the whole archive,
+  including indexes and events expiring exactly at `now`.
+- `events.forget()` stops pending and future writes through that binding and
+  calls `archive.forget(subject)`. Erase rows and indexes idempotently. Revoke
+  the ID atomically with deletion and check revocation and expiry at commit,
+  including queued writes and other processes. Never reuse a revoked ID.
+
+This mode skips JSONL, Hive ingestion and automatic proposals. The returned
+`trace_path` is empty and local replay is unavailable. Oversized results use
+inline truncation without disk spill. Runs with delegation, `notes` or
+`propose_memory` are rejected because they can write independently.
+The application remains responsible for any storage by its own tools, hooks
+and live `on_event` consumers, which still see in-memory data.
 
 ## The record is progressive, not snapshot-shaped
 
