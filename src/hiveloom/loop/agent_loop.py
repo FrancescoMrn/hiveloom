@@ -2225,7 +2225,7 @@ class AgentLoop:
             cost_usd=self._state.cost_usd,
             cost_source=cost_source,
             verification=verification,
-            trace_path=str(self._trace.path),
+            trace_path=str(self._trace.path or ""),
         )
         self._trace.emit(
             "run_finished",
@@ -2276,7 +2276,7 @@ class AgentLoop:
             cost_usd=self._state.cost_usd,
             duration_seconds=duration_seconds,
             run_id=self._run_id,
-            trace_path=str(self._trace.path),
+            trace_path=str(self._trace.path or ""),
             verdicts=verdicts or [],
             reason=reason,
             warnings=list(self._warnings),

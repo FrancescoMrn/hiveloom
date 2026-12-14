@@ -1,6 +1,6 @@
 """Trace event schema and the append-only TraceWriter.
 
-Every run produces a JSONL trace. Events share a common envelope (``run_id``,
+By default a run produces a JSONL trace. Events share a common envelope (``run_id``,
 ``harness_name``, ``harness_id``, ``harness_version_hash``, ``timestamp``,
 ``seq``, ``type``)
 plus a type-specific ``payload``. The spec's redaction keys, paths, and
@@ -38,7 +38,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from hiveloom.logging.journal import CONTEXT_EVENTS
-from hiveloom.logging.retention import ensure_trace_root
+from hiveloom.logging.retention import HostPersistence, ensure_trace_root
 from hiveloom.spec.loader import dump_spec, dump_spec_for_behavior_hash
 from hiveloom.spec.schema import HarnessSpec
 
@@ -249,7 +249,7 @@ class TraceRedactor:
 
 
 class TraceWriter:
-    """Writes trace events to ``<trace_dir>/<run_id>.jsonl`` (redacted).
+    """Write redacted events to a local journal or an exclusive host archive.
     """
 
     def __init__(
@@ -264,16 +264,20 @@ class TraceWriter:
         level: str = "journal",
         on_event=None,
         harness_id: str = "",
+        persistence: HostPersistence | None = None,
     ):
-        self._dir = ensure_trace_root(trace_dir)
-        self._path = self._dir / f"{run_id}.jsonl"
-        # A journal records every tool result in full, so it is as sensitive as
-        # the data the run touched: readable by its owner, nobody else. Applied
-        # to the directory and to the file before anything is written to it.
-        with suppress(OSError, NotImplementedError):  # pragma: no cover - Windows
-            self._dir.chmod(0o700)
-            self._path.touch(mode=0o600, exist_ok=True)
-            self._path.chmod(0o600)
+        self._persistence = persistence
+        self._path = None
+        if persistence is None:
+            self._dir = ensure_trace_root(trace_dir)
+            self._path = self._dir / f"{run_id}.jsonl"
+            # A journal records every tool result in full, so it is as sensitive as
+            # the data the run touched: readable by its owner, nobody else. Applied
+            # to the directory and to the file before anything is written to it.
+            with suppress(OSError, NotImplementedError):  # pragma: no cover - Windows
+                self._dir.chmod(0o700)
+                self._path.touch(mode=0o600, exist_ok=True)
+                self._path.chmod(0o600)
         self._run_id = run_id
         self._name = harness_name
         self._harness_id = harness_id
@@ -305,7 +309,7 @@ class TraceWriter:
         self.events: list[TraceEvent] = []
 
     @property
-    def path(self) -> Path:
+    def path(self) -> Path | None:
         return self._path
 
     @property
@@ -340,7 +344,7 @@ class TraceWriter:
         return digest
 
     def emit(self, event_type: str, **payload: Any) -> TraceEvent:
-        """Record an event: assign seq/timestamp, redact, append to JSONL.
+        """Assign seq and timestamp, redact, then send to the selected destination.
 
         Thread-safe: parallel tool execution calls this from worker threads.
         """
@@ -374,14 +378,17 @@ class TraceWriter:
                 "verification_result",
             }:
                 return event
-            # Chain over written lines only, and assign it inside the lock so
-            # concurrent tool threads cannot interleave a hash with a write.
-            event.prev = self._prev_hash
-            line = event.model_dump_json()
             self.events.append(event)
-            with self._path.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
-            self._prev_hash = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            if self._persistence is not None:
+                self._persistence.persist(event)
+            else:
+                # Chain over written lines only, and assign it inside the lock so
+                # concurrent tool threads cannot interleave a hash with a write.
+                event.prev = self._prev_hash
+                line = event.model_dump_json()
+                with self._path.open("a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+                self._prev_hash = hashlib.sha256(line.encode("utf-8")).hexdigest()
         if self._on_event is not None:
             try:
                 self._on_event(event)

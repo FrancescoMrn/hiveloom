@@ -23,6 +23,7 @@ from hiveloom.confine import ConfinementUnavailable
 from hiveloom.context.manager import ContextManager
 from hiveloom.events import build_event_bus
 from hiveloom.guardrails.builtin import build_guardrails
+from hiveloom.logging.retention import HostPersistence
 from hiveloom.logging.trace import TraceWriter, spec_version_hash
 from hiveloom.loop.agent_loop import AgentLoop, RunResult
 from hiveloom.loop.control import RunControl
@@ -273,6 +274,7 @@ def run_harness(
     ingest: bool = True,
     hive_path: str | Path | None = None,
     on_event=None,
+    persistence: HostPersistence | None = None,
     approve_trust=None,
     strong_model: StrongModel | None = None,
     literal_input: bool = False,
@@ -305,7 +307,8 @@ def run_harness(
     dict is passed by reference and never traced, so it is also the right place
     for values that must not be persisted.
 
-    Unless ``ingest`` is false, the completed run's trace is ingested into the
+    ``persistence`` replaces local journaling and disables Hive ingestion.
+    Otherwise, unless ``ingest`` is false, the completed run's trace is ingested into the
     Hive so ``hiveloom trace``/``stats`` see it immediately, and (if the spec
     opts in via ``evolution.auto_propose``) a failing run may auto-draft a
     gated evolution proposal — see :func:`_maybe_auto_propose`. ``on_event``
@@ -365,6 +368,11 @@ def run_harness(
     base = yaml_path.parent
     trust.ensure_trusted(base, approve_trust)
     spec = load_spec(yaml_path)
+    if persistence is not None:
+        if spec.delegation.enabled or spec.tool_names() & {"notes", "propose_memory"}:
+            raise ValueError("host persistence excludes delegation, notes and propose_memory")
+        # Use the existing no-spill mode so tool bodies cannot bypass the archive.
+        spec.context.tool_results.max_inline_bytes = 0
     spec = _apply_runtime_model_overrides(spec, model_override, provider_override)
     runtime_config = _runtime_config(
         spec, model_override=model_override, provider_override=provider_override
@@ -458,6 +466,7 @@ def run_harness(
             redact_paths=spec.logging.redact.paths,
             level=spec.logging.level,
             on_event=on_event,
+            persistence=persistence,
         )
         events = build_event_bus(spec, base, trace)
         # Named context_manager, not context: the `context` parameter is the
@@ -497,7 +506,7 @@ def run_harness(
         if router is not None:
             router.close()
 
-    if ingest:
+    if ingest and trace.path is not None:
         indexed = _ingest_trace(trace.path, hive_path)
         if indexed:
             # Auto-propose needs this run ingested before it can count the failure.
