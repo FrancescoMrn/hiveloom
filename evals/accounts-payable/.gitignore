@@ -1,0 +1,5 @@
+# Rebuilt by setup.py; run output stays local.
+data/
+harnesses/
+results/
+.home/
