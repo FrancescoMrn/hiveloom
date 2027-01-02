@@ -19,8 +19,6 @@ Offline (default, no credentials, no network beyond building). The demos live in
     failures is applied and confirmed by `assess`;
   * signal-lab's measured loop locates its failing tool, reverts a refuted
     change, keeps the confirmed one, and the evolved harness then succeeds;
-  * delegation-lab refers an unmeasured peer, then hands the task to it once
-    measured, verifies the answer, and records the lineage;
   * research-lab runs a research program with the packaged director harness:
     the fix is confirmed and kept, the generic idea is not, the program stops
     at the ceiling, and its promotion lands on the live harness.
@@ -131,10 +129,10 @@ def offline(hl: Hiveloom, work: Path) -> None:
             raise Check(f"installed {version} does not match the source tree")
         return version
 
-    @step("guide ships every topic, including signal and research")
+    @step("guide ships every topic, including improving and research")
     def guide():
         topics = {t["name"] for t in hl("guide", "--list", "--json")["topics"]}
-        missing = {"agents", "build", "run", "evolve", "signal", "research", "spec"} - topics
+        missing = {"agents", "build", "run", "evolve", "improving", "research", "spec"} - topics
         if missing:
             raise Check(f"missing topics {missing}")
         return f"{len(topics)} topics"
@@ -273,27 +271,6 @@ def offline(hl: Hiveloom, work: Path) -> None:
             raise Check(f"target {target}, verdicts {verdicts}")
         return f"aimed at {target}, confirmed"
 
-    delegation_lab = work / "harnesses" / "delegation-lab"
-
-    @step("delegation-lab: referral until the peer is measured, then a verified hand-off")
-    def delegation_loop():
-        peer = delegation_lab / "peers" / "ledger-desk"
-        hl("trust", str(peer), "--json")
-        hl("registry", "add", str(peer), "--json")
-        question = "What is the amount of invoice INV-1003?"
-        first = hl("run", str(delegation_lab), "--input-text", question, "--json")
-        referrals = [(r["harness"], r["reason"]) for r in first["referrals"]]
-        if first["delegations"] or referrals != [("ledger-desk", "below_fitness")]:
-            raise Check(f"unmeasured peer: {first['delegations']}, {referrals}")
-        for invoice in ("INV-1001", "inv-1005", "INV-1009"):
-            hl("run", str(peer), "--input-text", f"Amount of invoice {invoice}?", "--json")
-        second = hl("run", str(delegation_lab), "--input-text", question, "--json")
-        handed = [(d["harness"], d["status"]) for d in second["delegations"]]
-        if handed != [("ledger-desk", "success")] or "4200.00" not in second["output"]:
-            raise Check(f"measured peer: {handed}, {second['output'][:80]}")
-        children = hl("lineage", second["run_id"], "--json")["children"]
-        return f"referred, then delegated; {len(children)} delegation child in lineage"
-
     research_lab = work / "harnesses" / "research-lab"
 
     @step("research-lab: a director program keeps the fix, stops at the ceiling, promotes")
@@ -359,7 +336,7 @@ def offline(hl: Hiveloom, work: Path) -> None:
 
     for check in (install, guide, demos, lab_run, lab_signal, lab_lesson, lab_assess,
                   lab_evolve, lab_selection, routing_run, routing_evolve, signal_lab_loop,
-                  delegation_loop, research_loop, research_concepts, evolve_research):
+                  research_loop, research_concepts, evolve_research):
         check()
 
 

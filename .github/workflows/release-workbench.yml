@@ -53,7 +53,7 @@ jobs:
         run: uv sync --extra dev
       - name: Test the workbench backend
         run: |
-          uv run pytest -q tests/test_devtools_ui.py
+          uv run pytest -q tests/workbench/test_devtools_ui.py
           uv run ruff check devtools/ui/server.py devtools/ui/copilot/tools/workbench.py
       - name: Validate the bundled copilot harness
         env:

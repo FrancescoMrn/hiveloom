@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import subprocess
-from pathlib import Path
 
 import pytest
+from fixture_paths import REPO_ROOT
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ci_changes.py"
+SCRIPT = REPO_ROOT / "scripts" / "ci_changes.py"
 spec = importlib.util.spec_from_file_location("ci_changes", SCRIPT)
 ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
@@ -17,10 +17,10 @@ spec.loader.exec_module(ci)
 @pytest.mark.parametrize(
     ("paths", "jobs"),
     [
-        (["CONTRIBUTING.md", "CHANGELOG.md"], set()),
+        ([".github/CONTRIBUTING.md", "CHANGELOG.md"], set()),
         (["docs/models.md", "README.md"], {"build"}),
         (["AGENTS.md", "skills/hiveloom-run/SKILL.md"], {"build"}),
-        (["src/hiveloom/runner.py"], {"test", "build", "workbench"}),
+        (["src/hiveloom/runtime/runner.py"], {"test", "build", "workbench"}),
         (["pyproject.toml"], {"test", "build", "workbench"}),
         (["uv.lock"], {"test", "build", "workbench"}),
         ([".gitignore"], {"test", "build", "workbench"}),
@@ -52,7 +52,7 @@ def test_a_move_out_of_runtime_keeps_the_deleted_path(tmp_path, monkeypatch):
     original.write_text("# same contents\n")
     subprocess.run(["git", "add", "."], check=True)
     subprocess.run(["git", "commit", "-qm", "base"], check=True)
-    original.rename(tmp_path / "CONTRIBUTING.md")
+    original.rename(tmp_path / "CHANGELOG.md")
     subprocess.run(["git", "add", "-A"], check=True)
     subprocess.run(["git", "commit", "-qm", "move"], check=True)
     paths = ci.changed_paths("HEAD^", "HEAD")

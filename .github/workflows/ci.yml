@@ -49,7 +49,7 @@ jobs:
       - name: Ruff
         run: uv run ruff check .
       - name: Verify CI change routing
-        run: uv run pytest tests/test_ci_changes.py
+        run: uv run pytest tests/repo/test_ci_changes.py
       - name: Check the version wiring still resolves
         # There is one version now, `hiveloom.__version__`, and hatchling reads
         # it from there. What can still break silently is the wiring: a static
@@ -118,7 +118,7 @@ jobs:
     if: needs.lint.outputs.workbench == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # The workbench's Python side is already covered by tests/test_devtools_ui.py
+    # The workbench's Python side is already covered by tests/workbench/test_devtools_ui.py
     # in the `test` job. What exists nowhere else is the frontend and the
     # packaging around it: a TypeScript error, a failing UI test, or a wheel that
     # installs but carries no bundle would otherwise merge green and only surface
