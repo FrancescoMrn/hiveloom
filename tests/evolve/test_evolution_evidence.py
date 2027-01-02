@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hiveloom import construct
 from hiveloom.evolve.analyzer import analyze
 from hiveloom.evolve.evolver import build_evolve_prompt
 from hiveloom.evolve.proposals import create_proposal, proposal_payload
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import TraceWriter
 from hiveloom.spec.loader import load_spec

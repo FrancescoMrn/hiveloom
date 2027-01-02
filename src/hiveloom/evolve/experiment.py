@@ -33,7 +33,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from hiveloom.errors import SpecError
-from hiveloom.generate.llm import StrongModel
+from hiveloom.harness.generate.llm import StrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import spec_version_hash
 from hiveloom.spec.loader import atomic_write_text, harness_path, load_spec
@@ -89,8 +89,8 @@ def run_experiment(
     on_round: Callable[[RoundResult], None] | None = None,
 ) -> list[RoundResult]:
     """Run up to ``rounds`` measured evolution rounds on one harness. See the module doc."""
-    from hiveloom.eval_runner import run_eval
     from hiveloom.evals import resolve_eval_spec
+    from hiveloom.evals.runner import run_eval
 
     if not 1 <= rounds <= MAX_ROUNDS:
         raise SpecError(f"rounds must be between 1 and {MAX_ROUNDS}")

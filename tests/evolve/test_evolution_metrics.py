@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from hiveloom import construct
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode
 from hiveloom.evolve.analyzer import analyze
@@ -20,10 +19,11 @@ from hiveloom.evolve.evolver import (
     propose,
 )
 from hiveloom.evolve.proposals import create_proposal, proposal_payload
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
+from hiveloom.logging.metrics import RunMetric, record_run_metrics
 from hiveloom.logging.trace import TraceWriter
-from hiveloom.metrics import RunMetric, record_run_metrics
 from hiveloom.spec.loader import load_spec
 
 HARNESS_KEY = "metric-evolution-fixture"

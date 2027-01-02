@@ -21,13 +21,13 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
-from hiveloom.catalog import CATALOGS
 from hiveloom.errors import HiveloomError, SpecError
 from hiveloom.evolve.analyzer import MAX_ATTEMPT_HISTORY, FailureReport
-from hiveloom.generate.llm import StrongModel
+from hiveloom.harness.catalog import CATALOGS
+from hiveloom.harness.generate.llm import StrongModel
+from hiveloom.harness.package import trace_dir_relative_to
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import TraceRedactor, spec_version_hash
-from hiveloom.package import trace_dir_relative_to
 from hiveloom.spec.loader import (
     atomic_write_text,
     dump_spec,
@@ -38,7 +38,16 @@ from hiveloom.spec.loader import (
     spec_to_dict,
     validate_harness,
 )
-from hiveloom.spec.schema import ALWAYS_FROZEN, PLAYBOOK_FROZEN_FIELDS, HarnessSpec
+from hiveloom.spec.schema import (
+    ALWAYS_FROZEN,
+    PLAYBOOK_FROZEN_FIELDS,
+    CodeGuardrailRef,
+    CodeHookRef,
+    CodeToolRef,
+    CodeValidatorRef,
+    HarnessSpec,
+    without_retired_fields,
+)
 from hiveloom.tools.builtin import safe_path
 from hiveloom.tools.registry import ToolError
 
@@ -52,6 +61,14 @@ _COUNTER_RE = re.compile(r"^#\s*evolved:\s*(\d+)", re.MULTILINE)
 APPEND_SEGMENT = "+"
 #: The one append a proposal may carry that survives a spec version change.
 MEMORY_APPEND_PATH = f"memory.entries.{APPEND_SEGMENT}"
+
+
+#: Allowed relative path for evolved confined Python helper tools.
+_CONFINED_TOOL_FILE_RE = re.compile(r"^tools/confined/[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}\.py$")
+#: Allowed slug for evolved skills (`skills/<slug>/SKILL.md`).
+_SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+#: Allowed relative path for newly added playbook prompt files.
+_PLAYBOOK_PROMPT_FILE_RE = re.compile(r"^playbooks/[a-zA-Z0-9_][a-zA-Z0-9_/-]{0,63}\.md$")
 
 
 class ProposalError(HiveloomError):
@@ -131,6 +148,7 @@ class GateResult(BaseModel):
     accepted: list[YamlChange] = Field(default_factory=list)
     rejected: list[dict[str, str]] = Field(default_factory=list)  # {path, reason}
     code_changes: list[CodeChange] = Field(default_factory=list)
+    confined_code_changes: list[CodeChange] = Field(default_factory=list)
     prose_changes: list[ProseChange] = Field(default_factory=list)
 
 
@@ -143,6 +161,7 @@ class ApplyResult(BaseModel):
     applied_yaml: list[YamlChange] = Field(default_factory=list)
     rejected: list[dict[str, str]] = Field(default_factory=list)
     applied_code: list[str] = Field(default_factory=list)
+    applied_confined_code: list[str] = Field(default_factory=list)
     pending_code: list[str] = Field(default_factory=list)
     applied_prose: list[str] = Field(default_factory=list)
     pending_prose: list[str] = Field(default_factory=list)
@@ -535,7 +554,7 @@ def _covered(path: str, patterns: set[str]) -> bool:
     """True if ``path`` equals, or is a dotted sub-path of, one of ``patterns``.
 
     Case-insensitive, unconditionally — same principle and same reason as
-    `hiveloom.package.is_sensitive_path`'s casefold fix: a case-variant path
+    `hiveloom.harness.package.is_sensitive_path`'s casefold fix: a case-variant path
     (``"Model"``, ``"logging.Redact"``) must not slip past this check. It
     happens to be harmless *today* only because the mismatched-case write
     that would follow creates an unrecognized key `_commit`'s pydantic
@@ -624,6 +643,7 @@ def gate(spec: HarnessSpec, proposal: MutationProposal) -> GateResult:
         else:
             accepted.append(change)
 
+    effective_spec = spec
     if accepted:
         raw = spec_to_dict(spec)
         try:
@@ -632,45 +652,98 @@ def gate(spec: HarnessSpec, proposal: MutationProposal) -> GateResult:
             # validate, and must be reported, not raised at the caller.
             for change in accepted:
                 _set_dotted(raw, change.path, change.value)
-            spec_from_dict(raw, source="accepted evolution mutation batch")
+            candidate_spec = spec_from_dict(raw, source="accepted evolution mutation batch")
+            post_problem = _post_mutation_safety_problem(spec, candidate_spec)
+            if post_problem is not None:
+                raise SpecError(post_problem)
+            effective_spec = candidate_spec
         except SpecError as exc:
             reason = f"accepted mutation batch would produce an invalid spec: {exc}"
             rejected.extend({"path": change.path, "reason": reason} for change in accepted)
             accepted = []
 
-    prompt_files = {
+    existing_prompt_files = {
         Path(playbook.prompt).as_posix()
         for playbook in spec.playbooks
         if playbook.prompt
     }
+    effective_prompt_files = (
+        {
+            Path(playbook.prompt).as_posix()
+            for playbook in effective_spec.playbooks
+            if playbook.prompt
+        }
+        if _covered("playbooks", mutable) and not touches_frozen("playbooks", frozen)
+        else set()
+    )
+    prompt_files = existing_prompt_files | effective_prompt_files
+    skill_files = (
+        {
+            f"skills/{skill_name}/SKILL.md"
+            for skill_name in effective_spec.skills
+            if _SKILL_SLUG_RE.fullmatch(skill_name)
+        }
+        if _covered("skills", mutable) and not touches_frozen("skills", frozen)
+        else set()
+    )
+    allowed_prose_files = prompt_files | skill_files
+
     prose_changes = list(proposal.prose_changes)
-    code_changes: list[CodeChange] = []
+    raw_code_changes: list[CodeChange] = []
     # Proposal artifacts created before prose_changes existed used
     # code_changes for prompt Markdown. Reclassify those at the gate so queued
     # proposals keep the narrower approval path after an upgrade.
     for change in proposal.code_changes:
-        if Path(change.file).as_posix() in prompt_files:
+        if Path(change.file).as_posix() in allowed_prose_files:
             prose_changes.append(ProseChange.model_validate(change.model_dump()))
         else:
-            code_changes.append(change)
+            raw_code_changes.append(change)
 
     accepted_prose: list[ProseChange] = []
     for change in prose_changes:
         normalized = Path(change.file).as_posix()
-        if normalized not in prompt_files:
-            rejected.append(
-                {
-                    "path": change.file,
-                    "reason": "prose changes may only target declared playbook prompt files",
-                }
+        if normalized not in allowed_prose_files:
+            reason = (
+                "prose changes under skills/ require 'skills' in evolution.mutable and "
+                "must target a declared skills/<name>/SKILL.md file"
+                if normalized.startswith("skills/")
+                else "prose changes may only target declared playbook prompt files"
             )
+            rejected.append({"path": change.file, "reason": reason})
+            continue
+        if normalized in skill_files:
+            skill_problem = _skill_prose_problem(change.source, normalized)
+            if skill_problem is not None:
+                rejected.append({"path": change.file, "reason": skill_problem})
+                continue
+        accepted_prose.append(change)
+
+    tools_mutable = _covered("tools", mutable) and not touches_frozen("tools", frozen)
+    unconfined_files = _unconfined_code_files(spec) | _unconfined_code_files(effective_spec)
+    confined_tool_files = {
+        Path(ref.code.rsplit(":", 1)[0]).as_posix()
+        for ref in effective_spec.tools
+        if isinstance(ref, CodeToolRef) and ref.confined
+    }
+    code_changes: list[CodeChange] = []
+    confined_code_changes: list[CodeChange] = []
+    for change in raw_code_changes:
+        normalized = Path(change.file).as_posix()
+        if (
+            tools_mutable
+            and _CONFINED_TOOL_FILE_RE.fullmatch(normalized)
+            and normalized in confined_tool_files
+            and normalized not in unconfined_files
+        ):
+            confined_code_changes.append(change)
         else:
-            accepted_prose.append(change)
+            code_changes.append(change)
 
     return GateResult(
         accepted=accepted,
         rejected=rejected,
         code_changes=code_changes,
+        confined_code_changes=confined_code_changes,
         prose_changes=accepted_prose,
     )
 
@@ -771,6 +844,133 @@ def _carries_playbook_hook(value: Any) -> bool:
     if isinstance(value, list):
         return any(_carries_playbook_hook(item) for item in value)
     return False
+
+
+def _unconfined_code_files(spec: HarnessSpec) -> set[str]:
+    """Every relative Python file referenced outside ``CodeToolRef(confined=True)``."""
+    files: set[str] = set()
+    for tool_ref in spec.tools:
+        if isinstance(tool_ref, CodeToolRef) and not tool_ref.confined:
+            files.add(Path(tool_ref.code.rsplit(":", 1)[0]).as_posix())
+    for validator_ref in spec.verify.validators:
+        if isinstance(validator_ref, CodeValidatorRef):
+            files.add(Path(validator_ref.code.rsplit(":", 1)[0]).as_posix())
+    for guardrail_ref in spec.guardrails:
+        if isinstance(guardrail_ref, CodeGuardrailRef):
+            files.add(Path(guardrail_ref.code.rsplit(":", 1)[0]).as_posix())
+    for hook_ref in spec.hooks:
+        if isinstance(hook_ref, CodeHookRef):
+            files.add(Path(hook_ref.code.rsplit(":", 1)[0]).as_posix())
+    for playbook in spec.playbooks:
+        for hook in (playbook.on_enter, playbook.on_exit):
+            if hook:
+                files.add(Path(hook.rsplit(":", 1)[0]).as_posix())
+        for validator_ref in playbook.validators:
+            if isinstance(validator_ref, CodeValidatorRef):
+                files.add(Path(validator_ref.code.rsplit(":", 1)[0]).as_posix())
+    for ext_ref in spec.extensions:
+        if ext_ref.endswith(".py"):
+            files.add(Path(ext_ref).as_posix())
+    return files
+
+
+def _post_mutation_safety_problem(before: HarnessSpec, after: HarnessSpec) -> str | None:
+    """Reject YAML mutations that introduce unconfined code tools or unsafe paths."""
+    existing_unconfined = {
+        ref.code
+        for ref in before.tools
+        if isinstance(ref, CodeToolRef) and not ref.confined
+    }
+    existing_confined_refs = {
+        ref.code
+        for ref in before.tools
+        if isinstance(ref, CodeToolRef) and ref.confined
+    }
+    existing_confined_files = {
+        Path(code.rsplit(":", 1)[0]).as_posix() for code in existing_confined_refs
+    }
+    for ref in after.tools:
+        if not isinstance(ref, CodeToolRef):
+            continue
+        rel_file = Path(ref.code.rsplit(":", 1)[0]).as_posix()
+        if not ref.confined:
+            if ref.code not in existing_unconfined or rel_file in existing_confined_files:
+                return (
+                    f"evolved code tool '{ref.code}' must set confined: true "
+                    "under tools/confined/<name>.py"
+                )
+        elif ref.code not in existing_confined_refs:
+            if not _CONFINED_TOOL_FILE_RE.fullmatch(rel_file):
+                return (
+                    f"evolved confined tool '{ref.code}' must live under "
+                    "tools/confined/<name>.py"
+                )
+
+    existing_prompts = {
+        Path(pb.prompt).as_posix() for pb in before.playbooks if pb.prompt
+    }
+    for pb in after.playbooks:
+        if not pb.prompt:
+            continue
+        norm_prompt = Path(pb.prompt).as_posix()
+        if norm_prompt not in existing_prompts and not _PLAYBOOK_PROMPT_FILE_RE.fullmatch(
+            norm_prompt
+        ):
+            return (
+                f"evolved playbook prompt '{pb.prompt}' must live under "
+                "playbooks/<name>.md"
+            )
+        for validator_ref in pb.validators:
+            if isinstance(validator_ref, CodeValidatorRef):
+                existing_pb_validators = {
+                    v.code
+                    for old_pb in before.playbooks
+                    for v in old_pb.validators
+                    if isinstance(v, CodeValidatorRef)
+                }
+                if validator_ref.code not in existing_pb_validators:
+                    return "evolved playbooks cannot add new code validators"
+    lowered = _lowered_playbook_bar(before, after)
+    if lowered is not None:
+        return lowered
+
+    existing_skills = set(before.skills)
+    for skill_name in after.skills:
+        if skill_name not in existing_skills and not _SKILL_SLUG_RE.fullmatch(skill_name):
+            return f"evolved skill name '{skill_name}' must match [a-z0-9][a-z0-9_-]*"
+    return None
+
+
+def _lowered_playbook_bar(before: HarnessSpec, after: HarnessSpec) -> str | None:
+    """Refuse a batch that removes or loosens a check a playbook already had.
+
+    Playbook validators are acceptance checks like ``verify.validators``, so
+    making ``playbooks`` mutable must not be a way around them. A harness that
+    does want its checks to evolve lists ``verify.validators`` as mutable.
+    """
+    if _covered("verify.validators", set(before.evolution.mutable)):
+        return None
+    kept = {playbook.name: playbook.validators for playbook in after.playbooks}
+    for playbook in before.playbooks:
+        if any(check not in kept.get(playbook.name, []) for check in playbook.validators):
+            return f"playbook '{playbook.name}' must keep the validators it has"
+    if before.playbooks and after.playbooks:
+        start = before.playbooks[0]  # a run starts in the first playbook
+        if any(check not in after.playbooks[0].validators for check in start.validators):
+            return f"runs must still start under the validators of playbook '{start.name}'"
+    return None
+
+
+def _skill_prose_problem(source: str, rel_path: str) -> str | None:
+    from hiveloom.runtime.skills import parse_frontmatter
+
+    try:
+        front = parse_frontmatter(source, source=rel_path)
+    except SpecError as exc:
+        return str(exc)
+    if not str(front.get("description", "")).strip():
+        return f"{rel_path}: frontmatter needs a non-empty 'description'"
+    return None
 
 
 def _enables_dangerous_tool(change: YamlChange) -> bool:
@@ -986,15 +1186,19 @@ def apply_proposal(
     *,
     hive: Hive | None = None,
     approve_code: Callable[[CodeChange], bool] | None = None,
+    approve_confined_code: Callable[[CodeChange], bool] | None = None,
     approve_prose: Callable[[ProseChange], bool] | None = None,
     apply_yaml: bool = True,
     proposal_id: str | None = None,
 ) -> ApplyResult:
     """Gate and apply a proposal, versioning the spec and recording in the Hive.
 
-    ``approve_code`` and ``approve_prose`` are asked for each corresponding
-    file change and default to reject. YAML changes apply when ``apply_yaml``
-    is true and they pass the gate. The Hive
+    ``approve_code``, ``approve_confined_code``, and ``approve_prose`` are asked
+    for each corresponding file change and default to reject (when
+    ``approve_confined_code`` is omitted, it falls back to ``approve_code`` so
+    interactive CLI callers work seamlessly while autonomous loops can approve
+    confined helpers without approving in-process code hooks). YAML changes
+    apply when ``apply_yaml`` is true and they pass the gate. The Hive
     record keeps the proposal's prediction and what it changed, linked to
     ``proposal_id`` when it came from the queue, so the next version's runs can
     be assessed against the claim (see :mod:`hiveloom.evolve.assess`).
@@ -1009,7 +1213,7 @@ def apply_proposal(
     applied_yaml: list[YamlChange] = []
     new_spec = spec
     if apply_yaml and result.accepted:
-        raw = load_raw(yaml_path)
+        raw = without_retired_fields(load_raw(yaml_path))
         for change in result.accepted:
             _set_dotted(raw, change.path, change.value)
             applied_yaml.append(change)
@@ -1025,14 +1229,22 @@ def apply_proposal(
         (change, resolve_code_change_path(base, change.file, trace_dir=trace_dir))
         for change in result.code_changes
     ]
+    confined_code_targets = [
+        (change, resolve_code_change_path(base, change.file, trace_dir=trace_dir))
+        for change in result.confined_code_changes
+    ]
     prose_targets = [
         (change, resolve_code_change_path(base, change.file, trace_dir=trace_dir))
         for change in result.prose_changes
     ]
     applied_code: list[str] = []
+    applied_confined_code: list[str] = []
     pending_code: list[str] = []
     applied_prose: list[str] = []
     pending_prose: list[str] = []
+    confined_approver = (
+        approve_confined_code if approve_confined_code is not None else approve_code
+    )
     # Full re-validation needs the code changes already on disk, because it
     # imports the hooks — so writing has to precede validating, and a failure
     # there would leave the harness mutated and invalid. Snapshot everything
@@ -1046,6 +1258,19 @@ def apply_proposal(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(change.source, encoding="utf-8")
                 applied_code.append(change.file)
+            else:
+                pending_code.append(change.file)
+
+        for change, target in confined_code_targets:
+            approved = (
+                confined_approver(change) if confined_approver is not None else False
+            )
+            if approved:
+                snapshot.take(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(change.source, encoding="utf-8")
+                applied_code.append(change.file)
+                applied_confined_code.append(change.file)
             else:
                 pending_code.append(change.file)
 
@@ -1088,6 +1313,7 @@ def apply_proposal(
                     changes={
                         "paths": [change.path for change in applied_yaml],
                         "code": applied_code,
+                        "confined_code": applied_confined_code,
                         "prose": applied_prose,
                         "yaml_diff": diff[:_MAX_HISTORY_DIFF_CHARS],
                     },
@@ -1105,6 +1331,7 @@ def apply_proposal(
         applied_yaml=applied_yaml,
         rejected=result.rejected,
         applied_code=applied_code,
+        applied_confined_code=applied_confined_code,
         pending_code=pending_code,
         applied_prose=applied_prose,
         pending_prose=pending_prose,

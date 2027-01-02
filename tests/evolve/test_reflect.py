@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hiveloom import construct, runner
 from hiveloom.evolve.assess import attempt_history
 from hiveloom.evolve.evolver import MutationProposal, gate
 from hiveloom.evolve.reflect import maybe_reflect
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import load_spec
 
 

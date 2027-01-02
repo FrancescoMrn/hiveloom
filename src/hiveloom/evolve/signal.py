@@ -50,7 +50,8 @@ _FAMILY_LEVERS: dict[str, tuple[str, ...]] = {
     "playbook": ("playbooks",),
     "notes": ("system_prompt",),
     "memory": ("memory.entries",),
-    "delegation": ("delegation",),
+    # Only on runs a 1.2 to 1.4 runtime indexed; nothing here can change it.
+    "delegation": (),
     "model": ("model",),
     "input": ("system_prompt", "playbooks", "loop.steps"),
 }

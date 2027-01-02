@@ -1,15 +1,15 @@
 """The proposals queue: evolution proposals as reviewable, queueable artifacts.
 
-``evolve --propose`` (and, later, an automatic post-run trigger and an HTTP
-control plane) call :func:`create_proposal` instead of applying immediately.
+``evolve --propose`` and the automatic post-run trigger call
+:func:`create_proposal` instead of applying immediately.
 A human reviews the queue and calls :func:`apply_proposal_by_id` or
 :func:`reject_proposal` when ready. All propose/gate/apply logic still lives
 in :mod:`hiveloom.evolve.evolver`; this module only orchestrates and persists
 it in the Hive.
 
 Every function takes its ``hive``/``spec``/``harness_dir`` explicitly (no
-globals) so later callers — the auto-trigger and the HTTP control plane — can
-drive this queue without going through the CLI.
+globals) so other callers — the auto-trigger, the workbench — can drive this
+queue without going through the CLI.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from hiveloom import trust as trust_mod
 from hiveloom.errors import ProposalQueueError
 from hiveloom.evolve import evolver
 from hiveloom.evolve.analyzer import FailureReport
@@ -37,9 +36,10 @@ from hiveloom.evolve.evolver import (
     ProseChange,
     YamlChange,
 )
-from hiveloom.generate.llm import StrongModel
+from hiveloom.harness.generate.llm import StrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import spec_version_hash
+from hiveloom.runtime.safety import trust as trust_mod
 from hiveloom.spec.loader import harness_path, load_spec
 from hiveloom.spec.schema import HarnessSpec, MemoryEntry
 
@@ -144,7 +144,10 @@ def create_proposal(
     proposal = evolver.propose(spec, report, model)
     gate_result = evolver.gate(spec, proposal)
     queueable = bool(
-        gate_result.accepted or gate_result.code_changes or gate_result.prose_changes
+        gate_result.accepted
+        or gate_result.code_changes
+        or gate_result.confined_code_changes
+        or gate_result.prose_changes
     )
     if not queueable and not record_empty_as_rejected:
         raise ProposalQueueError("proposal has no applicable changes after gating")
@@ -343,11 +346,12 @@ def apply_proposal_by_id(
     proposal_id: str,
     *,
     approve_code: Callable[[CodeChange], bool] | None = None,
+    approve_confined_code: Callable[[CodeChange], bool] | None = None,
     approve_prose: Callable[[ProseChange], bool] | None = None,
     apply_yaml: bool = True,
     confirm_apply_yaml: Callable[[], bool] | None = None,
 ) -> ApplyResult:
-    """Apply a queued proposal, delegating gate+apply to :mod:`evolver` unchanged.
+    """Apply a queued proposal; gate and apply run in :mod:`evolver` unchanged.
 
     Re-derives ``spec_version_hash`` from the live harness first; if it no
     longer matches the hash the proposal was drafted against, raises
@@ -404,6 +408,7 @@ def apply_proposal_by_id(
             proposal,
             hive=hive,
             approve_code=approve_code,
+            approve_confined_code=approve_confined_code,
             approve_prose=approve_prose,
             apply_yaml=apply_yaml,
             proposal_id=proposal_id,
@@ -469,8 +474,8 @@ def _rebase_memory_appends(
 def proposal_payload(record: ProposalRecord) -> dict[str, Any]:
     """Expand a ``ProposalRecord``'s JSON-text columns into nested objects.
 
-    Shared by the CLI and the HTTP control plane so both callers build the
-    exact same JSON shape for a proposal — one place to keep it correct.
+    Shared by the CLI and the workbench so both callers build the exact
+    same JSON shape for a proposal — one place to keep it correct.
 
     The raw ``*_json`` columns are excluded: emitting them alongside the parsed
     forms sent every gate result and code-change body twice, once opaque and

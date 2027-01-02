@@ -11,9 +11,17 @@ signatures plus recent failed runs with their verifier feedback).
 - You may only change spec paths listed as **mutable** for this harness.
 - You may **never** change these frozen paths: {always_frozen} — nor any path
   the harness lists as frozen. Proposals touching them are rejected outright.
-- Regenerating a code hook's source is allowed but always requires explicit
-  human approval before it is applied.
-- A playbook prompt file listed in the current spec may be rewritten under
+- Regenerating an in-process code hook's source is allowed under `code_changes`
+  but always requires explicit human approval before it is applied.
+- When `tools` is mutable, deterministic Python helper tools may be added or
+  updated under `tools/confined/<name>.py` in `code_changes`, paired with a
+  `tools.+` YAML entry setting `{"code": "tools/confined/<name>.py:<fn>",
+  "description": "...", "confined": true}` (using `@hiveloom.tools.tool` and
+  type-annotated parameters). Confined tools run out-of-process with scrubbed
+  environment and no network access.
+- A playbook prompt file listed in the current spec — or a skill file
+  `skills/<name>/SKILL.md` when `skills` is mutable (with `---` YAML
+  frontmatter containing `name` and `description`) — may be written under
   `prose_changes`. Prose has its own approval gate. It cannot target hooks,
   extensions, validators, or an undeclared file.
 - Metric objectives are evaluator-owned and frozen. Never propose changing the
@@ -58,7 +66,7 @@ support.
 
 - **Signals** contrast failing and successful runs feature by feature: a tool
   called or erroring, a step violated, a playbook entered, a memory entry
-  shown, a peer delegated to, the executor model, the task's size. A `risk`
+  shown, the executor model, the task's size. A `risk`
   signal is more common in failures; a `protective` one is more common in
   successes (a tool the good runs call and the bad ones skip). `q` corrects for
   how many features were tested; trust `strong` signals, treat `suggestive`

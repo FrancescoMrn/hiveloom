@@ -11,8 +11,8 @@ import pytest
 # mirroring how test_evolve.py itself reuses test_hive.py's _write_trace.
 from test_evolve import _PROPOSAL_PAYLOAD, _fake_model, _harness, _report, _seed_failure, cli_runner
 
-from hiveloom import cli, construct
-from hiveloom import trust as trust_mod
+from hiveloom import cli
+from hiveloom.cli import evolve as cli_evolve
 from hiveloom.errors import ExitCode, ProposalQueueError, SpecError
 from hiveloom.evolve.evolver import ApplyResult, MutationProposal
 from hiveloom.evolve.evolver import apply_proposal as evolver_apply_proposal
@@ -26,9 +26,11 @@ from hiveloom.evolve.proposals import (
     list_proposals,
     reject_proposal,
 )
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import spec_version_hash
+from hiveloom.runtime.safety import trust as trust_mod
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import MemoryEntry
 
@@ -803,7 +805,7 @@ def test_legacy_prompt_code_change_needs_prose_approval_by_id(tmp_path: Path):
 def test_make_approve_prose_allowlist_json_and_interactive_modes(
     tmp_path: Path, monkeypatch
 ):
-    from hiveloom.cli import _make_approve_prose
+    from hiveloom.cli.evolve import _make_approve_prose
     from hiveloom.evolve.evolver import ProseChange
 
     harness = _harness(tmp_path)
@@ -823,10 +825,10 @@ def test_make_approve_prose_allowlist_json_and_interactive_modes(
 
 
 # --------------------------------------------------------------------------- #
-# cli._make_approve_code (shared by `evolve` and `proposals apply`)
+# cli.evolve._make_approve_code (shared by `evolve` and `proposals apply`)
 # --------------------------------------------------------------------------- #
 def test_make_approve_code_allowlist_json_and_interactive_modes(tmp_path: Path, monkeypatch):
-    from hiveloom.cli import _make_approve_code
+    from hiveloom.cli.evolve import _make_approve_code
     from hiveloom.evolve.evolver import CodeChange
 
     harness = _harness(tmp_path)
@@ -857,7 +859,7 @@ def test_cli_approve_code_strips_whitespace_and_drops_empty_entries(
         captured.append(allowlist)
         return lambda _change: False
 
-    monkeypatch.setattr(cli, "_make_approve_code", capture_allowlist)
+    monkeypatch.setattr(cli_evolve, "_make_approve_code", capture_allowlist)
     result = cli_runner.invoke(
         cli.app,
         [

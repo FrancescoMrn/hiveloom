@@ -15,7 +15,7 @@ from hiveloom.evolve.evolver import (
     propose,
 )
 from hiveloom.evolve.proposals import apply_proposal_by_id, create_proposal, reject_proposal
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import HarnessSpec
@@ -145,7 +145,7 @@ def test_cli_accepts_findings_without_prior_failed_runs(tmp_path, monkeypatch):
 
     harness = _harness(tmp_path)
     model = FakeStrongModel([_PROPOSAL_PAYLOAD])
-    monkeypatch.setattr("hiveloom.generate.llm.build_strong_model", lambda *a: model)
+    monkeypatch.setattr("hiveloom.harness.generate.llm.build_strong_model", lambda *a: model)
     result = CliRunner().invoke(cli.app, ["evolve", str(harness), "--propose", "--json",
                                         "--note", "Check retrieval coverage",
                                         "--note", "Formatting already passes"])

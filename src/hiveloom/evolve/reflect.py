@@ -24,9 +24,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from hiveloom.construct import memory_slug
 from hiveloom.errors import HiveloomError, SpecError
-from hiveloom.generate.llm import StrongModel
+from hiveloom.harness.construct import memory_slug
+from hiveloom.harness.generate.llm import StrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import TraceRedactor
 from hiveloom.spec.schema import HarnessSpec, MemoryEntry
@@ -239,7 +239,7 @@ def maybe_reflect(
             return []
         if isinstance(context, dict) and context.get("eval_run_id"):
             return []
-        from hiveloom.generate.llm import build_strong_model
+        from hiveloom.harness.generate.llm import build_strong_model
 
         with Hive(hive_path) as hive:
             last = _last_reflection_at(hive, spec.identity)

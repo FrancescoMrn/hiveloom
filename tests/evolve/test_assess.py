@@ -10,20 +10,21 @@ import yaml
 from test_signal import write_run
 from typer.testing import CliRunner
 
-from hiveloom import cli, construct, ext
-from hiveloom.eval_runner import run_eval
+from hiveloom import cli, ext
 from hiveloom.evals import EvalCase, EvalSpec, ScorerOutput
+from hiveloom.evals.runner import run_eval
 from hiveloom.evolve import proposals as proposals_mod
 from hiveloom.evolve.analyzer import analyze
 from hiveloom.evolve.assess import assess_all, assess_evolution, attempt_history
 from hiveloom.evolve.evolver import MutationProposal, apply_proposal
 from hiveloom.evolve.experiment import run_experiment
-from hiveloom.execution import RunExecutionEnvelope
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import TraceWriter, spec_version_hash
-from hiveloom.loop.agent_loop import RunResult
 from hiveloom.models.capabilities import IdentityEvidence, ModelProbeResult
+from hiveloom.runtime.execution import RunExecutionEnvelope
+from hiveloom.runtime.loop.agent_loop import RunResult
 from hiveloom.spec.loader import load_spec
 
 cli_runner = CliRunner()

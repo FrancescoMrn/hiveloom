@@ -6,12 +6,13 @@ import json
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
 # Reuse the Hive trace-writing helper from the Hive tests (tests dir is on sys.path).
-from test_hive import _write_trace
+from trace_files import write_trace
 from typer.testing import CliRunner
 
-from hiveloom import cli, construct
+from hiveloom import cli
 from hiveloom.errors import ExitCode, SpecError
 from hiveloom.evolve import evolver as evolver_mod
 from hiveloom.evolve.analyzer import FailureCluster, FailureReport, analyze
@@ -28,7 +29,8 @@ from hiveloom.evolve.evolver import (
     preview_yaml_changes,
     propose,
 )
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import spec_version_hash
 from hiveloom.spec.loader import load_spec
@@ -63,9 +65,9 @@ def _report() -> FailureReport:
 # Analyzer
 # --------------------------------------------------------------------------- #
 def test_analyze_builds_report_from_hive(tmp_path: Path):
-    _write_trace(tmp_path, "run_a", name="demo", status="verify_failed",
+    write_trace(tmp_path, "run_a", name="demo", status="verify_failed",
                  verifications=[(False, "not valid JSON")])
-    _write_trace(tmp_path, "run_b", name="demo", status="success")
+    write_trace(tmp_path, "run_b", name="demo", status="success")
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
         report = analyze(hive, "demo")
@@ -77,11 +79,11 @@ def test_analyze_builds_report_from_hive(tmp_path: Path):
 def test_analyze_scopes_counts_clusters_and_examples_to_one_version(tmp_path: Path):
     """Scoping is all-or-nothing: a report whose totals exclude a version but
     whose clusters or examples come from it would mislead the proposing model."""
-    _write_trace(tmp_path, "old_fail", name="demo", version="v1", status="verify_failed",
+    write_trace(tmp_path, "old_fail", name="demo", version="v1", status="verify_failed",
                  verifications=[(False, "not valid JSON")])
-    _write_trace(tmp_path, "new_fail", name="demo", version="v2", status="verify_failed",
+    write_trace(tmp_path, "new_fail", name="demo", version="v2", status="verify_failed",
                  verifications=[(False, "headings are wrong")])
-    _write_trace(tmp_path, "new_ok", name="demo", version="v2", status="success")
+    write_trace(tmp_path, "new_ok", name="demo", version="v2", status="success")
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
         pooled = analyze(hive, "demo")
@@ -100,7 +102,7 @@ def test_analyze_scopes_counts_clusters_and_examples_to_one_version(tmp_path: Pa
 
 def test_analyze_reports_no_runs_for_an_unrecorded_version(tmp_path: Path):
     """A version with no runs yet reports zeroes, not another version's stats."""
-    _write_trace(tmp_path, "old_fail", name="demo", version="v1", status="verify_failed",
+    write_trace(tmp_path, "old_fail", name="demo", version="v1", status="verify_failed",
                  verifications=[(False, "not valid JSON")])
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
@@ -572,8 +574,8 @@ def test_evolve_prompt_tells_the_proposer_where_memory_lives(tmp_path: Path):
 
 def _spec_system_prompt(harness: Path) -> str:
     """What the executor would be shown for this harness, memory included."""
-    from hiveloom.context.manager import ContextManager
     from hiveloom.models.fake import FakeModelProvider
+    from hiveloom.runtime.context.manager import ContextManager
 
     return ContextManager(load_spec(harness), FakeModelProvider([])).system()
 
@@ -952,8 +954,7 @@ def test_apply_code_change_cannot_escape_harness(tmp_path: Path):
 def test_apply_code_change_refuses_configured_trace_dir(tmp_path: Path):
     """Fix-round-3 regression: a code change may not target the harness's
     OWN (possibly reconfigured, non-default) trace directory either — the
-    same protection file_read/file_write and the HTTP control plane's
-    input_file get.
+    same protection file_read/file_write get.
     """
     harness = _harness(tmp_path)
     construct.set_value(harness, "logging.trace_dir", "run_logs")
@@ -1054,7 +1055,7 @@ def _seed_failure(tmp_path: Path, harness: Path) -> None:
     hand-written hash would read as history from a spec that no longer exists.
     """
     spec = load_spec(harness)
-    trace = _write_trace(
+    trace = write_trace(
         tmp_path, "run_a", name=spec.name, harness_id=spec.id,
         version=spec_version_hash(spec, harness),
         status="verify_failed", verifications=[(False, "not valid JSON")],
@@ -1064,7 +1065,7 @@ def _seed_failure(tmp_path: Path, harness: Path) -> None:
 
 
 def _fake_model(monkeypatch, *responses: str) -> None:
-    from hiveloom.generate import llm as llm_mod
+    from hiveloom.harness.generate import llm as llm_mod
 
     monkeypatch.setattr(
         llm_mod, "build_strong_model", lambda *a, **k: FakeStrongModel(list(responses))
@@ -1185,11 +1186,11 @@ def _forked_from_a_failure(tmp_path: Path) -> Path:
     """
     import shutil
 
-    from hiveloom import fork as fork_mod
-    from hiveloom import runner
     from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+    from hiveloom.runtime import fork as fork_mod
+    from hiveloom.runtime import runner
 
-    example = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+    example = HARNESSES / "example-summarizer"
     parent = tmp_path / "summarizer"
     shutil.copytree(example, parent)
     (parent / "notes.txt").write_text("The quick brown fox jumps over the lazy dog. " * 30)
@@ -1394,7 +1395,7 @@ def test_a_strong_model_budget_follows_the_declared_ceiling(monkeypatch):
     and it gets the same answer: ask the registry.
     """
     from hiveloom import ext
-    from hiveloom.generate import llm
+    from hiveloom.harness.generate import llm
 
     class _Info:
         max_output_tokens = 8192

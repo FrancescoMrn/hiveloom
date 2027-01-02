@@ -8,10 +8,11 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from hiveloom import cli, construct
+from hiveloom import cli
 from hiveloom.evolve import stats
 from hiveloom.evolve.analyzer import analyze
 from hiveloom.evolve.signal import locate_signal
+from hiveloom.harness import construct
 from hiveloom.logging.hive import FEATURES_INDEXED, Hive, derive_features
 from hiveloom.logging.trace import spec_version_hash
 from hiveloom.spec.loader import load_spec
@@ -152,7 +153,6 @@ def test_features_name_what_happened_but_not_how_it_ended():
             "payload": {
                 "execution": {"effective_model": "m1"},
                 "steps": [{"id": "read", "status": "failed", "violations": ["skipped"]}],
-                "delegations": [{"harness": "peer", "status": "success"}],
             },
         },
     ]
@@ -164,7 +164,7 @@ def test_features_name_what_happened_but_not_how_it_ended():
     assert {
         FEATURES_INDEXED, "input:long", "tool:http_get", "tool_error:http_get",
         "memory:cite-sources", "model:m1", "step:read:failed", "step_violation:read",
-        "delegation:peer:success", "friction:tool_error", "friction:tool_error@http_get",
+        "friction:tool_error", "friction:tool_error@http_get",
     } <= features
     # loop_limit restates a max_turns ending: it would explain failure by definition.
     assert not any("loop_limit" in f for f in features)
@@ -403,7 +403,7 @@ def test_the_prompt_carries_the_signal_map_as_its_own_section(tmp_path):
 
 def test_a_proposal_without_a_known_target_is_sent_back(tmp_path):
     from hiveloom.evolve.evolver import ProposalError, propose
-    from hiveloom.generate.llm import FakeStrongModel
+    from hiveloom.harness.generate.llm import FakeStrongModel
     from hiveloom.spec.schema import HarnessSpec
 
     with _population(tmp_path, failing=6, passing=6) as hive:
