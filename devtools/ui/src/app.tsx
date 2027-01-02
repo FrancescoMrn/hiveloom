@@ -39,7 +39,7 @@ export function App() {
   const [mobileRail, setMobileRail] = useState(false)
   const [railCollapsed, setRailCollapsed] = useState(false)
   const [inspectorWidth, setInspectorWidth] = useState(720)
-  const [inspectorView, setInspectorView] = useState<InspectorView>('interface')
+  const [inspectorView, setInspectorView] = useState<InspectorView>('use')
   const [inspectorViewKey, setInspectorViewKey] = useState(0)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [prefs, setPrefs] = useState(loadPrefs)
@@ -97,7 +97,7 @@ export function App() {
     setSelectedHarness(record.selection.harness_id ?? null)
     setSelectedRun(record.selection.run_id ?? null)
     setArtifact(null)
-    setInspectorView(record.selection.run_id ? 'trace' : 'interface')
+    setInspectorView(record.selection.run_id ? 'trace' : 'use')
     setInspectorViewKey((value) => value + 1)
     setInspectorOpen(Boolean(record.selection.harness_id))
     setMobileRail(false)
@@ -289,7 +289,7 @@ export function App() {
     setSelectedRun(null)
     setArtifact(null)
     setInspectorOpen(Boolean(id))
-    setInspectorView('interface')
+    setInspectorView('use')
     setInspectorViewKey((value) => value + 1)
     // Selecting never collapses the rail: the rail is how you got here, and
     // yanking it away punishes browsing. Collapsing stays a deliberate act
@@ -378,7 +378,7 @@ export function App() {
                   className="copilot-context-chip"
                   onClick={() => {
                     setArtifact(null)
-                    setInspectorView('interface')
+                    setInspectorView('use')
                     setInspectorViewKey((value) => value + 1)
                     setInspectorOpen(true)
                     setRailCollapsed(true)
@@ -393,18 +393,7 @@ export function App() {
                   <i className="ph ph-link-break" />
                 </button>
               </>
-            ) : (
-              <label className="copilot-context-picker" title="Attach a harness to this conversation">
-                <i className="ph ph-hexagon" />
-                <select aria-label="Attach a harness" value="" onChange={(event) => selectHarness(event.target.value)}>
-                  <option value="" disabled>Choose a harness…</option>
-                  {(harnesses ?? []).filter((item) => !item.is_fork).map((item) => (
-                    <option key={item.id} value={item.id}>{item.name}</option>
-                  ))}
-                </select>
-                <i className="ph ph-caret-down" />
-              </label>
-            )}
+            ) : null}
             {workspace.busy && <span className="live-chip"><span className="dot" /> working</span>}
           </div>
           <div className="copilot-mobile-actions">
@@ -438,6 +427,7 @@ export function App() {
         <div
           ref={workspaceElement}
           className="copilot-workspace"
+          data-inspector={showingInspector ? '1' : '0'}
           style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}
         >
           <CopilotChat
@@ -450,7 +440,6 @@ export function App() {
             directory={directory}
             model={copilotModel}
             onModel={setCopilotModel}
-            onOpenRun={(id) => selectRun(id)}
             onDetachRun={() => {
               setSelectedRun(null)
               if (inspectorOpen && !artifact) {

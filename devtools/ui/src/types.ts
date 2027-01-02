@@ -100,31 +100,6 @@ export interface Verdict {
   feedback: string
 }
 
-/** One completed hand-off, as `run_result_payload` and `run_finished` report it. */
-export interface Delegation {
-  harness: string
-  run_id: string
-  status: string
-  cost_usd: number
-  turns: number
-  output: string
-  reason: string
-}
-
-/**
- * A peer that would have fitted but was not used.
- *
- * `reason` is one of `no_candidates`, `below_fitness`, `none_fit`,
- * `unparsable`, `depth`, `cycle`, `budget`, `listed` — see docs/delegation.md.
- */
-export interface Referral {
-  harness: string
-  description: string
-  success_rate: number
-  total_runs: number
-  reason: string
-}
-
 export interface RunResult {
   type: 'run_result'
   ok: boolean
@@ -137,16 +112,6 @@ export interface RunResult {
   reason: string
   verdicts: Verdict[]
   artifacts: Artifact[]
-  /**
-   * What this run handed to a peer. Optional because a conversation stored
-   * before delegation existed has results without it — never because the
-   * server omits it.
-   */
-  delegations?: Delegation[]
-  /** Peers that fitted but were not used, so the reader can go there directly. */
-  referrals?: Referral[]
-  /** The share of `cost_usd` that was spent by children, not by this run. */
-  delegated_cost_usd?: number
 }
 
 export interface RunRow {
@@ -168,8 +133,8 @@ export interface RunRow {
   reason?: string
   trace_path?: string
   parent_run_id?: string | null
-  /** How this run hangs off its parent: a delegated peer run, or a fork. */
-  lineage_kind?: 'delegation' | 'fork' | null
+  /** How this run hangs off its parent: `fork`, or a kind older runtimes recorded. */
+  lineage_kind?: string | null
   forked_at_seq?: number | null
   /** Set when the run belongs to a fork this harness contains: the fork's folder. */
   fork_folder?: string | null
@@ -225,15 +190,11 @@ export interface CopilotInfo {
   /** `provider/id` an unset evolution model resolves to. */
   strong_model?: string
   version_hash: string
-  suggestions: string[]
-}
-
-export interface HarnessInterface {
-  exists: boolean
-  harness_id: string
-  path?: string
-  html: string
-  sha256?: string
+  /** The branch new harnesses are saved on; null outside a Git repository. */
+  git_branch: string | null
+  /** Example tasks for a new harness, offered while none is attached. */
+  starters: { icon: string; title: string; prompt: string }[]
+  suggestions: { text: string; needs: 'harness' | 'run' }[]
 }
 
 export interface ConversationMessage {
@@ -277,9 +238,8 @@ export interface MemoryRecord {
 export interface Lineage {
   run: RunRow | null
   ancestors: (RunRow | { run_id: string; missing: true })[]
-  /** Historically forks only; the Hive now returns every child here. */
   forks: RunRow[]
-  /** Every run started from this one, forks and delegated peer runs alike. */
+  /** Every run started from this one. */
   children?: RunRow[]
 }
 
@@ -290,10 +250,6 @@ export interface RunDetail {
   lineage: Lineage
   fork_points: ForkPoint[]
   artifacts: Artifact[]
-  /** Read back off the recorded `run_finished` event, like `artifacts`. */
-  delegations?: Delegation[]
-  referrals?: Referral[]
-  delegated_cost_usd?: number
 }
 
 export interface MaterializedContext {
@@ -662,4 +618,52 @@ export interface ResearchQuestion {
   asked_by: 'engine' | 'director'
   status: 'open' | 'answered' | 'withdrawn'
   answer: string | null
+}
+
+/** `hiveloom autopilot status`, as the Improve tab uses it. */
+export interface AutopilotStatus {
+  config: { enabled: boolean; mode: string; max_total_usd: number; auto_rollback?: boolean }
+  running: boolean
+  paused: boolean
+  trigger_ready: boolean
+  trigger_status: string
+  spent_usd: number
+  cycles: number
+  rollbacks: number
+  last_cycle_at: string | null
+  active_promotion: Record<string, unknown> | null
+  dataset: { working_cases: number; regression_cases: number }
+  snapshots: string[]
+}
+
+export interface HarnessDataset {
+  summary: { working_cases: number; regression_cases: number }
+  criteria: { id: string; says: string }[]
+  cases: {
+    id: string
+    input: string
+    expected: Record<string, unknown>
+    provenance: string
+    source_run_id: string | null
+    created_at: string
+  }[]
+}
+
+/** A conversation a backend holds with this harness through `hiveloom serve`. */
+export interface ServedSession {
+  session_id: string
+  external_id: string | null
+  created_at: string
+  updated_at: string
+  messages: number
+  first_message: string
+}
+
+export interface ServedMessage {
+  message_id: string
+  role: 'user' | 'assistant'
+  content: string
+  status: string
+  run_id: string | null
+  created_at: string
 }

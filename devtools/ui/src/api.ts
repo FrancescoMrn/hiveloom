@@ -1,6 +1,7 @@
 import {
   HiveloomApiError,
   type ApiError,
+  type AutopilotStatus,
   type Attachment,
   type Catalog,
   type CopilotInfo,
@@ -9,8 +10,8 @@ import {
   type ConversationSelection,
   type ConversationSummary,
   type Harness,
+  type HarnessDataset,
   type HarnessDetail,
-  type HarnessInterface,
   type ApplyResult,
   type Comparison,
   type ForkResult,
@@ -24,6 +25,8 @@ import {
   type RunResult,
   type RunDetail,
   type RunRow,
+  type ServedMessage,
+  type ServedSession,
   type TraceEvent,
   type VersionTags,
   type WorkbenchDirectory,
@@ -144,9 +147,6 @@ export const api = {
   harnesses: () => call<{ harnesses: Harness[] }>('/api/harnesses').then((r) => r.harnesses),
 
   harness: (id: string) => call<HarnessDetail>(`/api/harnesses/${id}`),
-
-  harnessInterface: (id: string) =>
-    call<HarnessInterface>(`/api/harnesses/${id}/interface`),
 
   saveSpec: (id: string, yaml: string) =>
     call<{ ok: true; id: string }>(`/api/harnesses/${id}/spec`, {
@@ -272,6 +272,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
+
+  /* --------------------------------------------------------- autopilot */
+
+  autopilot: (id: string) => call<AutopilotStatus>(`/api/harnesses/${id}/autopilot`),
+  setAutopilot: (id: string, mode: string) =>
+    call<AutopilotStatus>(`/api/harnesses/${id}/autopilot`, { method: 'PUT', body: JSON.stringify({ mode }) }),
+  autopilotAction: (id: string, action: 'run' | 'pause' | 'resume' | 'rollback') =>
+    call<{ ok?: true }>(`/api/harnesses/${id}/autopilot/${action}`, { method: 'POST', body: '{}' }),
+  dataset: (id: string) => call<HarnessDataset>(`/api/harnesses/${id}/dataset`),
+
+  /* ------------------------------ conversations kept by `hiveloom serve` */
+
+  sessions: (id: string) =>
+    call<{ sessions: ServedSession[] }>(`/api/harnesses/${id}/sessions`).then((r) => r.sessions),
+  sessionMessages: (id: string, sessionId: string) =>
+    call<{ messages: ServedMessage[] }>(`/api/harnesses/${id}/sessions/${encodeURIComponent(sessionId)}`).then(
+      (r) => r.messages,
+    ),
 
   /* --------------------------------------------------------- evolution */
 

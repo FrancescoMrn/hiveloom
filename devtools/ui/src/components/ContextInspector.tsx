@@ -4,17 +4,17 @@ import { loadPrefs } from '../prefs'
 import type {
   Harness,
   HarnessDetail,
-  HarnessInterface,
   RunRow,
   VersionTags,
 } from '../types'
+import { Autopilot } from './Autopilot'
 import { Evolve } from './Evolve'
 import { Research } from './Research'
-import { InterfacePreview } from './CopilotCanvas'
 import { SpecEditor } from './SpecEditor'
 import { ForkResume } from './ForkResume'
 import { HarnessSettings } from './HarnessSettings'
 import { Trajectory } from './Trajectory'
+import { UseHarness } from './UseHarness'
 import { Versions } from './Versions'
 import { Label, Notice, Stat, StatRow } from './common'
 
@@ -26,11 +26,11 @@ export type InspectorView =
   | 'spec'
   | 'improve'
   | 'research'
-  | 'interface'
+  | 'use'
   | 'settings'
 
 const VIEWS: { id: InspectorView; label: string; icon: string }[] = [
-  { id: 'interface', label: 'Use', icon: 'ph-play-circle' },
+  { id: 'use', label: 'Use', icon: 'ph-play-circle' },
   { id: 'overview', label: 'Overview', icon: 'ph-info' },
   { id: 'runs', label: 'Runs', icon: 'ph-list-magnifying-glass' },
   { id: 'trace', label: 'Trace', icon: 'ph-path' },
@@ -45,8 +45,8 @@ const VIEWS: { id: InspectorView; label: string; icon: string }[] = [
  * Deterministic counterpart to the copilot conversation.
  *
  * Chat can explain or act on these facts, but it is never the only route to
- * them: selecting a harness or run opens the exact spec, journal, versions,
- * proposals, and generated interface here.
+ * them: selecting a harness or run opens the exact spec, journal, versions
+ * and proposals here, and a form that runs the harness.
  */
 export function ContextInspector({
   harnessId,
@@ -76,23 +76,20 @@ export function ContextInspector({
   onRefresh: () => Promise<void>
 }) {
   const [view, setView] = useState<InspectorView>(
-    runId ? 'trace' : requestedView ?? 'interface',
+    runId ? 'trace' : requestedView ?? 'use',
   )
   const [harness, setHarness] = useState<HarnessDetail | null>(null)
   const [tags, setTags] = useState<VersionTags>({})
-  const [harnessInterface, setHarnessInterface] = useState<HarnessInterface | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     try {
-      const [detail, versionTags, interfaceRecord] = await Promise.all([
+      const [detail, versionTags] = await Promise.all([
         api.harness(harnessId),
         api.tags(harnessId),
-        api.harnessInterface(harnessId),
       ])
       setHarness(detail)
       setTags(versionTags)
-      setHarnessInterface(interfaceRecord)
       setError(null)
     } catch (exc) {
       setError(String(exc))
@@ -101,7 +98,7 @@ export function ContextInspector({
 
   useEffect(() => {
     setHarness(null)
-    setView(runId ? 'trace' : requestedView ?? 'interface')
+    setView(runId ? 'trace' : requestedView ?? 'use')
     void load()
   }, [harnessId, load])
 
@@ -111,8 +108,7 @@ export function ContextInspector({
 
   useEffect(() => {
     if (requestedView) setView(requestedView)
-    if (requestedView === 'interface') void load()
-  }, [load, requestedView, requestedViewKey])
+  }, [requestedView, requestedViewKey])
 
   const changed = async () => {
     await Promise.all([load(), onRefresh()])
@@ -223,13 +219,24 @@ export function ContextInspector({
         ) : view === 'spec' ? (
           <SpecEditor harness={harness} onSaved={changed} />
         ) : view === 'improve' ? (
-          <Evolve
-            harness={harness}
-            evolveModel={loadPrefs().evolveModel}
-            onApplied={changed}
-            onCompare={() => setView('versions')}
-            onOpenResearch={() => setView('research')}
-          />
+          <div className="improve-view">
+            <Evolve
+              harness={harness}
+              evolveModel={loadPrefs().evolveModel}
+              onApplied={changed}
+              onCompare={() => setView('versions')}
+              onOpenResearch={() => setView('research')}
+            />
+            <Autopilot
+              key={harness.id}
+              harness={harness}
+              onChanged={changed}
+              onOpenRun={(id) => {
+                onSelectRun(id)
+                setView('trace')
+              }}
+            />
+          </div>
         ) : view === 'research' ? (
           <Research
             harness={harness}
@@ -239,30 +246,16 @@ export function ContextInspector({
               setView('trace')
             }}
           />
-        ) : view === 'interface' ? (
-          harnessInterface?.exists ? (
-            <InterfacePreview
-              data={{
-                ...harnessInterface,
-                harness_id: harness.id,
-                harness_name: harness.name,
-              }}
-              onChanged={changed}
-              onOpenRun={(id) => {
-                onSelectRun(id)
-                setView('trace')
-              }}
-            />
-          ) : (
-            <div className="inspector-empty-action">
-              <i className="ph ph-play-circle" />
-              <h3>This harness does not have a Use interface yet</h3>
-              <p>
-                Ask the copilot to “create an interface for {harness.name}”. Once created,
-                opening this harness will bring you directly here to run it.
-              </p>
-            </div>
-          )
+        ) : view === 'use' ? (
+          <UseHarness
+            key={harness.id}
+            harness={harness}
+            onChanged={changed}
+            onOpenRun={(id) => {
+              onSelectRun(id)
+              setView('trace')
+            }}
+          />
         ) : null}
       </div>
     </aside>

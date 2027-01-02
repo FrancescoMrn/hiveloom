@@ -5,8 +5,9 @@ import { api } from '../api'
 import { runLabel } from '../runs'
 import type { Artifact, Attachment, CopilotInfo, Harness, RunRow, WorkbenchDirectory } from '../types'
 import type { CopilotWorkspace } from '../useCopilot'
-import { DelegationTrail, MessageBody } from './messages'
+import { MessageBody } from './messages'
 import { StatusPill } from './common'
+import { ContextPick } from './ContextPick'
 import { ModelPicker } from './ModelPicker'
 
 const ARTIFACT_LABELS: Record<string, { icon: string; title: string }> = {
@@ -26,7 +27,6 @@ const ARTIFACT_LABELS: Record<string, { icon: string; title: string }> = {
   harness_stats: { icon: 'ph-chart-line-up', title: 'Harness results' },
   version_comparison: { icon: 'ph-git-diff', title: 'Version comparison' },
   improvement_proposal: { icon: 'ph-sparkle', title: 'Improvement proposal' },
-  interface: { icon: 'ph-browser', title: 'Standalone interface' },
   research_program: { icon: 'ph-flask', title: 'Research program' },
 }
 
@@ -42,11 +42,10 @@ export function CopilotChat({
   onModel,
   onArtifact,
   onDetachRun,
-  onOpenRun,
 }: {
   info: CopilotInfo | null
   harness: Harness | null
-  /** Offered as one-click choices while no harness is attached. */
+  /** What the composer's harness menu offers. */
   harnesses?: Harness[]
   onSelectHarness?: (id: string) => void
   run: RunRow | null
@@ -57,8 +56,6 @@ export function CopilotChat({
   onModel: (model: string) => void
   onArtifact: (artifact: Artifact) => void
   onDetachRun: () => void
-  /** Navigate to a run id (a delegated child run); the trail is hidden without it. */
-  onOpenRun?: (runId: string) => void
 }) {
   const empty = workspace.messages.length === 0
   const [draft, setDraft] = useState('')
@@ -124,13 +121,13 @@ export function CopilotChat({
         {empty ? (
           <div className="copilot-welcome">
             <img className="copilot-welcome-mark" src={logo} alt="Hiveloom" width={42} height={42} />
-            <h1>What are we working on today?</h1>
-            {!harness && onSelectHarness && (
-              <HarnessChoices
-                lead={harnesses.length ? 'Pick a harness to work on, or ask Hiveloom to create one.' : 'No harnesses yet — ask Hiveloom to create one.'}
-                harnesses={harnesses}
-                onSelect={onSelectHarness}
-              />
+            <h1>{harness ? <>What should we do with <span>{harness.name}?</span></> : 'What are we working on today?'}</h1>
+            {!harness && (
+              <p>
+                {harnesses.length
+                  ? 'Describe a task to build a harness for it, or choose one you have.'
+                  : 'Describe a task, and Hiveloom builds a harness for it.'}
+              </p>
             )}
           </div>
         ) : (
@@ -173,19 +170,11 @@ export function CopilotChat({
                     ))}
                   </div>
                 )}
-                {message.result && onOpenRun && (
-                  <DelegationTrail result={message.result} onOpenRun={onOpenRun} />
-                )}
                 {message.result && (
                   <div className="copilot-run-meta mono">
                     <StatusPill status={message.result.status} />
                     <span>{message.result.turns} turns</span>
                     <span>${message.result.cost_usd.toFixed(4)}</span>
-                    {(message.result.delegated_cost_usd ?? 0) > 0 && (
-                      <span className="delegated-cost">
-                        incl. ${message.result.delegated_cost_usd!.toFixed(4)} delegated
-                      </span>
-                    )}
                     <span>{message.result.duration_seconds.toFixed(1)}s</span>
                   </div>
                 )}
@@ -197,17 +186,35 @@ export function CopilotChat({
       </div>
 
       <div className="copilot-composer-wrap">
-        {(harness || run) && (
-          <div className="copilot-context-row">
-            <span>Context</span>
-            {harness && (
-              <span className="copilot-context-chip">
-                <i className="ph ph-hexagon" /> {harness.name}
+        <div className="copilot-composer">
+          <div className="copilot-composer-context">
+            <span className="context-item context-place" title="Harnesses are folders on this computer, and run on it">
+              <i className="ph ph-desktop" /> This computer
+            </span>
+            {onSelectHarness && (
+              <ContextPick
+                label="Harness"
+                icon="ph-hexagon"
+                value={harness?.id ?? ''}
+                disabled={workspace.busy}
+                up={!empty}
+                onChange={onSelectHarness}
+                options={[
+                  { id: '', label: 'New harness', note: 'Describe the task below' },
+                  ...harnesses
+                    .filter((item) => !item.is_fork || item.id === harness?.id)
+                    .map((item) => ({ id: item.id, label: item.name, note: item.description })),
+                ]}
+              />
+            )}
+            {info?.git_branch && (
+              <span className="context-item" title="The Git branch your harnesses are saved on">
+                <i className="ph ph-git-branch" /> <span className="ellipsis">{info.git_branch}</span>
               </span>
             )}
             {run && (
-              <span className="copilot-context-chip" title={run.run_id}>
-                <i className="ph ph-list-magnifying-glass" /> {runLabel(run)}
+              <span className="context-item" title={run.run_id}>
+                <i className="ph ph-list-magnifying-glass" /> <span className="ellipsis">{runLabel(run)}</span>
                 <button
                   className="copilot-context-remove"
                   onClick={onDetachRun}
@@ -219,69 +226,79 @@ export function CopilotChat({
               </span>
             )}
           </div>
-        )}
-        {attachments.length > 0 && (
-          <div className="copilot-attachment-row">
-            {attachments.map((attachment, index) => (
-              <span className="copilot-attachment" key={`${attachment.path}-${index}`}>
-                <i className="ph ph-file" />
-                <span className="ellipsis">{attachment.name}</span>
-                <button
-                  onClick={() => setAttachments((current) => current.filter((_, item) => item !== index))}
-                  title={`Remove ${attachment.name}`}
-                >
-                  <i className="ph ph-x" />
+          <div className="copilot-composer-box">
+            <input
+              ref={fileInput}
+              type="file"
+              multiple
+              hidden
+              onChange={(event) => void attach(event.target.files)}
+            />
+            <textarea
+              ref={input}
+              rows={1}
+              value={draft}
+              disabled={workspace.busy}
+              placeholder={harness ? `Ask for a run, an explanation or an improvement of ${harness.name}` : 'Describe a task, or ask anything'}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault()
+                  void submit()
+                }
+              }}
+            />
+            {attachments.length > 0 && (
+              <div className="copilot-attachment-row">
+                {attachments.map((attachment, index) => (
+                  <span className="copilot-attachment" key={`${attachment.path}-${index}`}>
+                    <i className="ph ph-file" />
+                    <span className="ellipsis">{attachment.name}</span>
+                    <button
+                      onClick={() => setAttachments((current) => current.filter((_, item) => item !== index))}
+                      title={`Remove ${attachment.name}`}
+                    >
+                      <i className="ph ph-x" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="copilot-composer-bar">
+              <button
+                className="composer-tool"
+                disabled={workspace.busy || uploading}
+                onClick={() => {
+                  if (!harness) {
+                    setNeedsHarness(true)
+                    return
+                  }
+                  fileInput.current?.click()
+                }}
+                title={harness ? `Add files to ${harness.name}` : 'Select a harness before adding files'}
+                aria-label={harness ? `Add files to ${harness.name}` : 'Add files'}
+              >
+                <i className={`ph ${uploading ? 'ph-circle-notch spin' : 'ph-plus'}`} />
+              </button>
+              <ModelPicker
+                variant="chip"
+                directory={directory}
+                value={model}
+                ariaLabel="Copilot model"
+                onChange={onModel}
+              />
+              <span className="copilot-composer-gap" />
+              {workspace.busy ? (
+                <button className="copilot-stop" onClick={() => void workspace.stop()} title="Stop gracefully">
+                  <i className="ph ph-stop" />
                 </button>
-              </span>
-            ))}
+              ) : (
+                <button className="seat-send" disabled={!draft.trim()} onClick={() => void submit()} title="Send (⌘ or Ctrl + Enter)" aria-label="Send">
+                  <i className="ph ph-arrow-up" />
+                </button>
+              )}
+            </div>
           </div>
-        )}
-        <div className="copilot-composer">
-          <input
-            ref={fileInput}
-            type="file"
-            multiple
-            hidden
-            onChange={(event) => void attach(event.target.files)}
-          />
-          <button
-            className="composer-tool"
-            disabled={workspace.busy || uploading}
-            onClick={() => {
-              if (!harness) {
-                setNeedsHarness(true)
-                return
-              }
-              fileInput.current?.click()
-            }}
-            title={harness ? `Add files to ${harness.name}` : 'Select a harness before adding files'}
-            aria-label={harness ? `Add files to ${harness.name}` : 'Add files'}
-          >
-            <i className={`ph ${uploading ? 'ph-circle-notch spin' : 'ph-plus'}`} />
-          </button>
-          <textarea
-            ref={input}
-            rows={1}
-            value={draft}
-            disabled={workspace.busy}
-            placeholder="Ask Hiveloom to build, run, explain, improve, or create an interface…"
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-                event.preventDefault()
-                void submit()
-              }
-            }}
-          />
-          {workspace.busy ? (
-            <button className="copilot-stop" onClick={() => void workspace.stop()} title="Stop gracefully">
-              <i className="ph ph-stop" />
-            </button>
-          ) : (
-            <button className="seat-send" disabled={!draft.trim()} onClick={() => void submit()} title="Send to Hiveloom">
-              <i className="ph ph-arrow-up" />
-            </button>
-          )}
         </div>
         {attachmentError && <div className="copilot-attachment-error">{attachmentError}</div>}
         {needsHarness && !harness && onSelectHarness && (
@@ -296,25 +313,36 @@ export function CopilotChat({
             </button>
           </div>
         )}
-        <div className="copilot-composer-tools">
-          <ModelPicker
-            variant="chip"
-            directory={directory}
-            value={model}
-            ariaLabel="Copilot model"
-            onChange={onModel}
-          />
-          <span>⌘/Ctrl + Enter · framework actions are journalled</span>
-        </div>
       </div>
-      {empty && (
+      {empty && !harness && (
+        <div className="copilot-start">
+          <div className="starters">
+            {(info?.starters ?? []).map((starter) => (
+              <button
+                key={starter.title}
+                onClick={() => {
+                  setDraft(starter.prompt)
+                  input.current?.focus()
+                }}
+              >
+                <i className={`ph ${starter.icon}`} />
+                <strong>{starter.title}</strong>
+                <span>{starter.prompt}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {empty && harness && (
         <div className="copilot-empty-actions">
-          {(info?.suggestions ?? []).map((suggestion) => (
-            <button key={suggestion} onClick={() => void submit(suggestion)}>
-              <i className="ph ph-arrow-up-right" />
-              <span>{suggestion}</span>
-            </button>
-          ))}
+          {(info?.suggestions ?? [])
+            .filter((suggestion) => suggestion.needs === 'harness' || run)
+            .map((suggestion) => (
+              <button key={suggestion.text} onClick={() => void submit(suggestion.text)}>
+                <i className="ph ph-arrow-up-right" />
+                <span>{suggestion.text}</span>
+              </button>
+            ))}
         </div>
       )}
     </section>
@@ -381,7 +409,6 @@ function artifactSummary(artifact: Artifact): string {
   const data = record(artifact.data)
   if (artifact.kind === 'target_run') return `${data.harness_name ?? 'Harness'} · ${data.status ?? 'finished'}`
   if (artifact.kind === 'harness_created') return String(data.name ?? 'New harness')
-  if (artifact.kind === 'interface') return `${data.harness_name ?? 'Harness'} interface`
   if (artifact.kind === 'run_evidence') {
     const run = record(data.run)
     return run.run_id ? runLabel({ run_id: String(run.run_id), alias: run.alias as string | null }) : 'Run evidence'
