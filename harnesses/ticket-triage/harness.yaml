@@ -93,16 +93,6 @@ egress:
   mode: redact
   detect_credentials: true
   patterns: []
-delegation:
-  enabled: false
-  directory: local
-  when:
-  - model_choice
-  min_peer_success_rate: 0.0
-  min_peer_runs: 0
-  max_depth: 2
-  budget_share: 0.5
-  exclude: []
 evolution:
   enabled: true
   mutable:

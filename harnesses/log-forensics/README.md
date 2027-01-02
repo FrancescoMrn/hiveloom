@@ -5,12 +5,12 @@
 > spilled whole and read back by handle, the command confined with
 > runtime-private state hidden.
 
-Updated for hiveloom 1.4.0. Hosted providers need an API key. A command produces 77 KB of
-output, and the harness has to answer three questions about it — including one
-whose answer is in the last line — without ever holding the log in context and
-with declared argv, no network, and runtime-private state hidden.
+A command produces 77 KB of output, and the harness has to answer three
+questions about it — including one whose answer is in the last line — without
+ever holding the log in context and with declared argv, no network, and
+runtime-private state hidden.
 
-Three mechanisms do the work:
+Four mechanisms do the work:
 
 - **`confinement`** decides what `cat` and `grep` may do once they run, which
   is a different question from the allowlist deciding *which* commands run.
@@ -20,6 +20,8 @@ Three mechanisms do the work:
   `search_tool_result` and `read_tool_result` tools appear at that first spill
   and read it back.
 - **`egress`** screens the request that carries all of this to the provider.
+- **`validators/check_facts.py`** compares the three facts with the log itself. A
+  wrong count is sent back with the reason, never returned as a success.
 
 ## Run it
 
@@ -28,10 +30,12 @@ uv sync                       # install the pinned runtime
 cp .env.example .env          # add ANTHROPIC_API_KEY
 hiveloom validate . --json
 hiveloom confinement . --json # what THIS machine will actually enforce
+hiveloom trust .              # approve validators/check_facts.py, once
 hiveloom run . --input-text "Investigate data/service.log and report the three facts." --json
 ```
 
-Expected output, verified against `schemas/output.json`:
+Expected output, checked for shape (`schemas/output.json`) and for truth
+(`validators/check_facts.py`):
 
 ```json
 {"dominant_failure_code": "POOL_EXHAUSTED", "error_count": 84, "build_digest": "8F2C-77A1-DE30"}
@@ -50,6 +54,9 @@ hiveloom trace <run_id> --json
 - The turns after it call `search_tool_result` to count `ERROR` and each
   `code=` value, then `read_tool_result` at a byte offset near the end for the
   `digest=` on the SUMMARY line.
+- The search ignores case, so `ERROR` finds 85 matches: 84 error lines and the
+  `errors=84` in the summary. A model that reports 85 fails verification, is told
+  why, and answers again.
 
 That last step is the point. Before spilling, an oversized result was cut to
 its leading characters, so the tail — where totals and the digest live — was

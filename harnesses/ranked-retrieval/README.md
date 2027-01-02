@@ -59,6 +59,7 @@ The first live harness or eval run uses the configured model provider, but the
 dataset, retrieval tool, validators, and scorers are local and deterministic:
 
 ```bash
+hiveloom trust .                  # approve the folder's code, once
 hiveloom run . --input-text \
   "Rank up to three records about PostgreSQL query performance." --json
 hiveloom eval run eval.yaml --json

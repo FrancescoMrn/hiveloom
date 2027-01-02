@@ -60,6 +60,7 @@ context:
     max_inline_bytes: 16384
     preview_head_bytes: 2048
     preview_tail_bytes: 1024
+    transforms: true
 guardrails:
 - builtin: max_cost_usd
   value: 0.25
@@ -100,6 +101,8 @@ verify:
   validators:
   - builtin: output_schema
     schema_file: ./schemas/output.json
+  - code: validators/check_facts.py:validate
+    description: All three facts are true of the log itself
   on_fail:
     action: retry_with_feedback
     max_retries: 2
@@ -137,3 +140,8 @@ evolution:
     enabled: false
     min_failures: 5
     cooldown_hours: 24.0
+  reflect:
+    enabled: false
+    'on': failure
+    max_lessons: 1
+    cooldown_minutes: 30.0
