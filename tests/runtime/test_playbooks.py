@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, runner
 from hiveloom.errors import SpecError
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
-from hiveloom.playbooks import PlaybookManager, load_playbooks
+from hiveloom.runtime import runner
+from hiveloom.runtime.playbooks import PlaybookManager, load_playbooks
 from hiveloom.spec.loader import load_spec
 from hiveloom.tools.registry import build_registry
 
@@ -500,11 +501,42 @@ def test_a_hook_cannot_be_smuggled_in_by_rewriting_the_list(tmp_path: Path):
     assert "frozen from evolution" in result.rejected[0]["reason"]
 
 
+def test_evolution_cannot_lower_a_playbook_s_own_bar(tmp_path: Path):
+    """A playbook's validators are acceptance checks, not scaffolding."""
+    directory = _two_playbooks(tmp_path)
+    construct.set_value(directory, "evolution.mutable", ["playbooks"])
+    check = {"builtin": "regex_match", "pattern": "total: [0-9]+"}
+    looser = {"builtin": "regex_match", "pattern": "."}
+    overview = {"name": "overview", "description": "O"}
+    targeting = {"name": "targeting", "description": "T"}
+    construct.set_value(directory, "playbooks", [{**overview, "validators": [check]}, targeting])
+
+    same = {**overview, "description": "Better words", "validators": [check]}
+    for value, accepted in (
+        ([same, targeting], True),
+        ([{**same, "validators": [check, looser]}, targeting], True),  # stricter is fine
+        ([same], True),  # a playbook without checks may go
+        ([overview, targeting], False),  # check removed
+        ([{**same, "validators": [looser]}, targeting], False),  # check loosened
+        ([targeting], False),  # playbook removed with its check
+        ([targeting, same], False),  # the run would start without it
+    ):
+        result = _gate(directory, "playbooks", value)
+        assert bool(result.accepted) is accepted, value
+        if not accepted:
+            assert "validators" in result.rejected[0]["reason"]
+    assert not _gate(directory, "playbooks.0.validators", []).accepted
+
+    # An owner who lets the harness evolve its checks has said so explicitly.
+    construct.set_value(directory, "evolution.mutable", ["playbooks", "verify.validators"])
+    assert _gate(directory, "playbooks", [overview, targeting]).accepted
+
+
 # --------------------------------------------------------------------------- #
 # Operator-driven playbook switch
 # --------------------------------------------------------------------------- #
 def test_an_operator_can_switch_the_playbook_mid_run(tmp_path: Path):
-    from hiveloom.loop.control import RunControl
+    from hiveloom.runtime.loop.control import RunControl
 
     directory = _two_playbooks(tmp_path)
     control = RunControl()
@@ -527,7 +559,7 @@ def test_an_operator_can_switch_the_playbook_mid_run(tmp_path: Path):
 
 def test_the_model_is_told_when_an_operator_moves_it(tmp_path: Path):
     """A mode change the model cannot see is a mode change it will misread."""
-    from hiveloom.loop.control import RunControl
+    from hiveloom.runtime.loop.control import RunControl
 
     directory = _two_playbooks(tmp_path)
     control = RunControl()
@@ -544,7 +576,7 @@ def test_the_model_is_told_when_an_operator_moves_it(tmp_path: Path):
 
 def test_an_exit_gate_refuses_an_operator_switch_too(tmp_path: Path):
     """An operator switch is a request through the same door, not a way around it."""
-    from hiveloom.loop.control import RunControl
+    from hiveloom.runtime.loop.control import RunControl
 
     directory = _base_harness(tmp_path)
     (directory / "hooks").mkdir(exist_ok=True)
@@ -574,7 +606,7 @@ def test_an_exit_gate_refuses_an_operator_switch_too(tmp_path: Path):
 
 
 def test_an_operator_switch_on_a_harness_without_playbooks_is_traced(tmp_path: Path):
-    from hiveloom.loop.control import RunControl
+    from hiveloom.runtime.loop.control import RunControl
 
     directory = _base_harness(tmp_path)
     control = RunControl()

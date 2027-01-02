@@ -9,17 +9,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
-from hiveloom import construct, runner
-from hiveloom.generate.llm import FakeStrongModel, StrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel, StrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.journal import state_at
 from hiveloom.logging.trace import payload_hash
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.models.provider import ContextOverflowError
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import load_spec
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 
 _VALID_SUMMARY = json.dumps(
     {"title": "Fox", "summary": "A fox jumps a dog.", "key_points": ["fox", "dog"]}
@@ -460,7 +462,7 @@ def test_auto_propose_raising_strong_model_does_not_fail_the_run(
 ):
     harness = _auto_harness(tmp_path, min_failures=1)
 
-    with caplog.at_level(logging.WARNING, logger="hiveloom.runner"):
+    with caplog.at_level(logging.WARNING, logger="hiveloom.runtime.runner"):
         result = runner.run_harness(
             harness, "x", provider=_failing_provider(), strong_model=_RaisingStrongModel()
         )

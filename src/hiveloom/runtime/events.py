@@ -51,8 +51,8 @@ from pathlib import Path
 from typing import Any
 
 from hiveloom import ext
-from hiveloom import hooks as _builtin_hooks  # noqa: F401 - factory registration
 from hiveloom.logging.trace import TraceWriter
+from hiveloom.runtime import hooks as _builtin_hooks  # noqa: F401 - factory registration
 from hiveloom.spec.schema import BuiltinHookRef, CodeHookRef, HarnessSpec
 
 EVENTS: tuple[str, ...] = (

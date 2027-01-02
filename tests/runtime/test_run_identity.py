@@ -8,7 +8,7 @@ from pathlib import Path
 
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import TraceWriter
-from hiveloom.runner import run_harness
+from hiveloom.runtime.runner import run_harness
 
 
 def test_runner_has_no_grouping_identity() -> None:

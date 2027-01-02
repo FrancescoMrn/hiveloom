@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hiveloom import construct, runner
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 
 CONTEXT_TOOL = '''
 import json
@@ -21,6 +22,8 @@ def peek(label: str, run_context) -> str:
         "dsn": run_context["context"].get("database_url"),
         "keys": sorted(run_context),
         "input": run_context["input"],
+        "harness_dir": run_context["harness_dir"],
+        "workdir": run_context["workdir"],
     })
 '''
 
@@ -85,6 +88,7 @@ def test_tool_receives_caller_context(tmp_path: Path):
     assert set(reported["keys"]) == {
         "input",
         "harness_dir",
+        "workdir",
         "run_id",
         "harness_id",
         "harness_name",
@@ -94,6 +98,8 @@ def test_tool_receives_caller_context(tmp_path: Path):
         "context",
         "artifacts",
     }
+    # No isolated workdir was requested, so tools work in the harness folder.
+    assert reported["workdir"] == reported["harness_dir"]
 
 
 def test_run_context_is_hidden_from_the_model_schema(tmp_path: Path):

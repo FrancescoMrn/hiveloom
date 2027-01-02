@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hiveloom import construct, runner
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response
 from hiveloom.models.provider import ModelResponse, ToolCall, Usage
+from hiveloom.runtime import runner
 from hiveloom.spec.schema import HarnessSpec
 
 # Two tools that rendezvous: each drops a marker file, then polls for the

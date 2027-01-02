@@ -7,10 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, eval_runner, runner
-from hiveloom.loop import policies
+from hiveloom.evals import runner as eval_runner
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.models.provider import ContextOverflowError, ProviderError, ProviderUnreachable
+from hiveloom.runtime import runner
+from hiveloom.runtime.loop import policies
 
 
 def _no_verify(harness_dir: Path) -> None:

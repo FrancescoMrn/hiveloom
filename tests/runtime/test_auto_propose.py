@@ -17,13 +17,13 @@ from pathlib import Path
 # (e.g. test_evolve.py importing _write_trace from test_hive.py).
 from test_run_integration import _auto_harness
 
-from hiveloom import construct
 from hiveloom.evolve.proposals import create_proposal
-from hiveloom.generate.llm import FakeStrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.generate.llm import FakeStrongModel
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import spec_version_hash
-from hiveloom.loop.agent_loop import RunResult
-from hiveloom.runner import _maybe_auto_propose
+from hiveloom.runtime.loop.agent_loop import RunResult
+from hiveloom.runtime.runner import _maybe_auto_propose
 from hiveloom.spec.loader import load_spec
 
 _NEW_ISSUE = "brand new different issue"  # a signature the seeded proposal has not seen

@@ -9,9 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from hiveloom import __version__, construct, runner
-from hiveloom.execution import RunExecutionEnvelope
+from hiveloom import __version__
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.execution import RunExecutionEnvelope
 
 
 def _harness(tmp_path: Path, *, validator: bool = False) -> Path:

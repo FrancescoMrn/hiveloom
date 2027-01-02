@@ -15,10 +15,11 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, runner
-from hiveloom.loop.agent_loop import AgentLoop
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response
 from hiveloom.models.provider import ModelConfig, ModelResponse, Usage
+from hiveloom.runtime import runner
+from hiveloom.runtime.loop.agent_loop import AgentLoop
 from hiveloom.spec.schema import ModelConfig as SpecModelConfig
 
 
@@ -378,7 +379,7 @@ def test_a_model_override_keeps_the_declared_provider_params(tmp_path: Path, mon
     pinned run to whichever upstream a router chose — indistinguishable from
     model variance in the results, and invisible in the spec on disk.
     """
-    from hiveloom.runner import _apply_runtime_model_overrides
+    from hiveloom.runtime.runner import _apply_runtime_model_overrides
     from hiveloom.spec.schema import HarnessSpec
 
     spec = HarnessSpec.model_validate(

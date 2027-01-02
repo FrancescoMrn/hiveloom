@@ -7,10 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, runner
 from hiveloom.errors import SpecError
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import HarnessSpec, LoopConfig
 

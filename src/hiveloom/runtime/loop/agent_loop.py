@@ -1,6 +1,6 @@
 """The synchronous agent loop engine.
 
-The loop's *strategy* is a pluggable :class:`~hiveloom.loop.policies.LoopPolicy`
+The loop's *strategy* is a pluggable :class:`~hiveloom.runtime.loop.policies.LoopPolicy`
 (``react``/``plan_then_act``/``sequential_steps``/``best_of_n`` builtin, more
 via extensions). The loop drives guardrail hooks, the lifecycle event bus, the
 tool registry, context assembly, and the verify step, emitting a trace event at
@@ -23,30 +23,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from hiveloom import confine, delegation, ext
-from hiveloom.context import spill
-from hiveloom.context.manager import ContextManager
-from hiveloom.context.notes import (
-    FALLBACK_MAX_NOTE_BYTES as FALLBACK_NOTE_BYTES,
-)
-from hiveloom.context.notes import NOTES_TOOL, NotesStore, NotesTool
-from hiveloom.context.spill import SpillError, SpillStore
-from hiveloom.delegation import DelegationRecord, PeerCandidate
-from hiveloom.egress import EgressFilter
-from hiveloom.egress import policy_name as egress_policy_name
-from hiveloom.events import EventBus
-from hiveloom.execution import (
-    ModelCallIdentity,
-    RunExecutionEnvelope,
-    StepExecutionRecord,
-    VerificationSummary,
-    execution_fingerprint,
-)
-from hiveloom.guardrails.base import Guardrail, RunState
-from hiveloom.guardrails.builtin import MaxCostGuardrail
+from hiveloom import ext
 from hiveloom.logging.trace import TraceWriter, harness_snapshot, payload_hash
-from hiveloom.loop.control import RunControl
-from hiveloom.loop.policies import LoopPolicy, StepPolicyHalt, build_policy
 from hiveloom.models.provider import (
     ContextOverflowError,
     ModelConfig,
@@ -57,11 +35,35 @@ from hiveloom.models.provider import (
     Usage,
 )
 from hiveloom.models.router import ModelRouter, portable_messages
-from hiveloom.playbooks import PlaybookManager
-from hiveloom.private import RunBoundary
+from hiveloom.runtime.context import spill
+from hiveloom.runtime.context.manager import OPEN_ANSWERS, WORDS_ONLY, ContextManager
+from hiveloom.runtime.context.notes import (
+    FALLBACK_MAX_NOTE_BYTES as FALLBACK_NOTE_BYTES,
+)
+from hiveloom.runtime.context.notes import NOTES_TOOL, NotesStore, NotesTool
+from hiveloom.runtime.context.spill import SpillError, SpillStore
+from hiveloom.runtime.events import EventBus
+from hiveloom.runtime.execution import (
+    ModelCallIdentity,
+    RunExecutionEnvelope,
+    StepExecutionRecord,
+    VerificationSummary,
+    execution_fingerprint,
+)
+from hiveloom.runtime.guardrails.base import Guardrail, RunState
+from hiveloom.runtime.handback import HAND_BACK_TOOL, HANDED_BACK, HandBackTool
+from hiveloom.runtime.intake import MAX_CALLS, PHASE, START_TASK_TOOL, Filled, Intake
+from hiveloom.runtime.loop.control import RunControl
+from hiveloom.runtime.loop.policies import LoopPolicy, StepPolicyHalt, build_policy
+from hiveloom.runtime.playbooks import PlaybookManager
+from hiveloom.runtime.safety import confine
+from hiveloom.runtime.safety.egress import EgressFilter
+from hiveloom.runtime.safety.egress import policy_name as egress_policy_name
+from hiveloom.runtime.safety.private import RunBoundary
+from hiveloom.spec import io_contract
 from hiveloom.spec.schema import ContextConfig, HarnessSpec
 from hiveloom.tools.builtin import PROPOSE_MEMORY_TOOL, ProposeMemoryTool
-from hiveloom.tools.registry import SearchToolsTool, ToolError, ToolRegistry, ToolResult
+from hiveloom.tools.registry import ToolError, ToolRegistry, ToolResult
 from hiveloom.verify.base import (
     ToolEvidenceRecord,
     VerdictResult,
@@ -73,6 +75,8 @@ from hiveloom.verify.base import (
 # Builtins whose ``path`` argument the compaction summary indexes (see
 # ``ContextManager.note_file_access``), with the verb the index shows.
 _FILE_TOOLS = {"file_read": "read", "file_write": "written"}
+#: Calls beside the conversation: no turn of it, and no point to fork from.
+_ASIDE = ("compaction", PHASE)
 _EVIDENCE_RECORD_LIMIT = 2_000
 _EVIDENCE_STRING_LIMIT = 4_000
 _EVIDENCE_LIST_LIMIT = 2_000
@@ -113,14 +117,25 @@ class RunResult(BaseModel):
     """The outcome of a harness run."""
 
     # success | verify_failed | guardrail_halt | step_failed | max_turns
-    # truncated | stopped | error
+    # truncated | stopped | handed_back | error
     status: str
     output: str = ""
+    # What a successful run answered with: "result" (it went through every
+    # check the harness declares) or "reply" (plain words, only when the caller
+    # takes them; see ``run_harness(expect=...)``). Empty for every other status.
+    kind: str = ""
+    # Why a run gave its task back, for status "handed_back" only:
+    # {"reason": "not_mine" | "too_big", "note": str, "to": str}.
+    hand_back: dict[str, str] | None = None
+    # The fields a message in plain words was turned into, and the ones it did
+    # not give (see ``hiveloom.runtime.intake``). Unset for typed input.
+    input: Any = None
+    missing: list[str] = Field(default_factory=list)
     # Why a run ended as "error", as a kind a runner can branch on without
     # reading `reason`: provider_unreachable | provider_error |
     # context_overflow | policy (a policy hook failed on its own, at run
-    # start or around a model turn) | tool_abort | unknown. A delegated run
-    # adopts the peer's kind with its status. Empty for every other status.
+    # start or around a model turn) | tool_abort | unknown. Empty for every
+    # other status.
     failure_kind: str = ""
     turns: int = 0
     # Compaction's summarization calls: paid for and journaled like any model
@@ -146,14 +161,6 @@ class RunResult(BaseModel):
     runtime_config: dict[str, Any] = Field(default_factory=dict)
     execution: RunExecutionEnvelope | None = None
     steps: list[StepExecutionRecord] = Field(default_factory=list)
-    # Peer harnesses this run actually handed work to, in order. `cost_usd`
-    # above INCLUDES what they spent — the parent's budget is the user's total
-    # budget — and `delegated_cost_usd` is that share, so the split is visible.
-    delegations: list[DelegationRecord] = Field(default_factory=list)
-    # Peers that fit but were not used automatically: who they are, how they
-    # measure, and why. This is what lets a run tell the user "ask X instead".
-    referrals: list[dict[str, Any]] = Field(default_factory=list)
-    delegated_cost_usd: float = 0.0
 
     def artifacts_of(self, kind: str) -> list[Any]:
         """The ``data`` payloads of every artifact of one kind, in order."""
@@ -227,8 +234,23 @@ class AgentLoop:
         hive_path: str | Path | None = None,
         run_boundary: RunBoundary | None = None,
         approve_network: Callable[[str], bool] | None = None,
+        expect: str = io_contract.EXPECT_RESULT,
+        intake: Intake | None = None,
     ):
         self._spec = spec
+        self._intake = intake
+        self._filled: dict[str, Any] | None = None
+        self._missing: list[str] = []
+        # A message that did not start the job: nothing said about it is a result.
+        self._only_words = False
+        self._open = expect == io_contract.EXPECT_ANY
+        # A result that failed its checks was attempted in this run. From then
+        # on only a result ends it: words must not be a way around the checks.
+        self._result_refused = False
+        if self._open:
+            context.set_answer_note(self._answer_note)
+        hand_back = registry.get(HAND_BACK_TOOL)
+        self._hand_back = hand_back if isinstance(hand_back, HandBackTool) else None
         self._base = Path(base_dir)
         self._provider = provider
         self._registry = registry
@@ -298,17 +320,6 @@ class AgentLoop:
         self._state = RunState(tool_names=set(registry.names()))
         self._provider_calls: list[dict[str, Any]] = []
         self._warnings: list[str] = []
-        # Delegation bookkeeping. `depth`/`chain` come from the lineage this
-        # run was started with, so an inherited chain is what depth and cycle
-        # refusals are judged against — not something this run can restate.
-        self._delegation = spec.delegation
-        self._delegation_depth = int((lineage or {}).get("depth") or 0)
-        self._delegation_chain = list((lineage or {}).get("chain") or [])
-        self._delegations: list[DelegationRecord] = []
-        self._referrals: list[dict[str, Any]] = []
-        self._referred: set[str] = set()
-        self._candidate_cache: list[PeerCandidate] | None = None
-        self._verify_fail_delegated = False
         self._usage = Usage()
         self._verification_attempts = 0
         self._tool_evidence: list[ToolEvidenceRecord] = []
@@ -377,7 +388,11 @@ class AgentLoop:
         if names is None:
             return
         self._registry.set_active(
-            [name for name in names if name in self._initial_active_tools]
+            [
+                name
+                for name in (*names, HAND_BACK_TOOL)
+                if name in self._initial_active_tools
+            ]
         )
 
     def emit_step_event(self, event: str, **payload: Any) -> None:
@@ -409,10 +424,18 @@ class AgentLoop:
             runtime_config=self._runtime_config,
             history_turns=len(self._history),
             resumed=self._resume,
+            **({"expect": io_contract.EXPECT_ANY} if self._open else {}),
             # Where this run came from, when it is a fork: the parent run and
             # the exact journal point it re-entered. This is what lets the Hive
             # compare a fork against its parent on the prefix they share.
             **({"lineage": self._lineage} if self._lineage else {}),
+            # Files read from the owner's bucket: they can change there, so the
+            # journal says which version this run had.
+            **(
+                {"file_sources": self._context_values["file_sources"]}
+                if self._context_values.get("file_sources")
+                else {}
+            ),
             # What produced this run, not just its 12-hex fingerprint: the
             # dumped spec plus a manifest of every local behavioural file. A
             # journal that only names a version hash cannot be forked without
@@ -463,6 +486,20 @@ class AgentLoop:
             return self._finish("guardrail_halt", reason=halt)
 
         self._enter_initial_playbook()
+
+        if self._intake is not None and not self._resume:
+            try:
+                ended = self._take_in(self._intake)
+            except GuardrailHalt as exc:
+                return self._finish("guardrail_halt", reason=str(exc))
+            except Exception as exc:  # noqa: BLE001 - surface as an error run, not a crash
+                return self._finish(
+                    "error",
+                    reason=f"{type(exc).__name__}: {exc}",
+                    failure_kind=_failure_kind(exc),
+                )
+            if ended is not None:
+                return ended
 
         # Prior turns first, so the current input stays the newest message —
         # policies and compaction both rely on that position.
@@ -521,14 +558,6 @@ class AgentLoop:
             )
         if not self._resume:
             self._context.add_user(self._run_input)
-        self._setup_delegation_tools()
-        if self._delegation_mode("on_start"):
-            try:
-                delegated = self._delegate_whole_task(mode="on_start")
-            except GuardrailHalt as exc:
-                return self._finish("guardrail_halt", reason=str(exc))
-            if delegated is not None:
-                return delegated
         try:
             self._policy.on_run_start(self)
         except StepPolicyHalt as exc:
@@ -599,6 +628,8 @@ class AgentLoop:
                     return self._finish("error", reason=str(exc), failure_kind="tool_abort")
                 if halt is not None:
                     return self._finish("guardrail_halt", reason=halt)
+                if self._hand_back is not None and self._hand_back.given is not None:
+                    return self._finish(HANDED_BACK, reason=self._hand_back.given["note"])
                 self._state.tool_turns += 1
                 # A turn that reached a tool is productive: the truncation
                 # streak is about turns that produce nothing at all.
@@ -677,9 +708,14 @@ class AgentLoop:
             self._last_output_block = None
             self._state.output = output
 
+            if not truncation_exhausted and not policy_incomplete and self._is_reply(output):
+                return self._finish("success", output=output, kind=io_contract.REPLY)
+
             if loop.require_verification:
                 verdicts = self._verify(output)
                 last_verdicts = verdicts
+                if output.strip() and not all(v.passed for v in verdicts):
+                    self._result_refused = True
                 if (
                     all(v.passed for v in verdicts)
                     and not policy_incomplete
@@ -698,9 +734,6 @@ class AgentLoop:
                         f"Verification failed:\n{feedback}\nRevise your answer and try again."
                     )
                     continue
-                escalated = self._escalate_on_verify_fail()
-                if escalated is not None:
-                    return escalated
                 if truncation_exhausted:
                     return self._finish(
                         "truncated",
@@ -731,6 +764,73 @@ class AgentLoop:
                 else ""
             ),
         )
+
+    def _take_in(self, intake: Intake) -> RunResult | None:
+        """Turn the message into the harness's fields before the run starts.
+
+        Returns the finished run when it ends here: a needed field is missing,
+        or the task was given back. Otherwise the run goes on, with the fields
+        as its input when the message was a request for the job.
+        """
+        message, by = self._run_input, "code"
+        value = intake.without_a_model(message)
+        if value is None:
+            by, tools = "model", [intake.tool()]
+            if self._hand_back is not None:
+                tools.append(
+                    {
+                        "name": self._hand_back.name,
+                        "description": self._hand_back.description,
+                        "input_schema": self._hand_back.input_schema,
+                    }
+                )
+            filled = Filled()
+            for _attempt in range(MAX_CALLS):
+                prompt = intake.prompt(self._history, message, filled.error)
+                response = self._complete_model_call(
+                    intake.system(), [{"role": "user", "content": prompt}], tools, PHASE
+                )
+                calls = {call.name: call.input for call in response.tool_calls}
+                if self._hand_back is not None and HAND_BACK_TOOL in calls:
+                    try:
+                        self._hand_back.run(**calls[HAND_BACK_TOOL])
+                    except ToolError as exc:
+                        filled.error = str(exc)
+                        continue
+                    note = (self._hand_back.given or {}).get("note", "")
+                    return self._finish(HANDED_BACK, reason=note)
+                if START_TASK_TOOL not in calls:
+                    if self._open:
+                        self._only_words = True
+                        return None
+                    return self._finish(
+                        "verify_failed", reason="the message does not ask for this harness's task"
+                    )
+                filled = intake.read(calls[START_TASK_TOOL], message)
+                if not filled.error:
+                    break
+            if filled.value is None:
+                return self._ask_for(filled)
+            value = filled.value
+        self._filled = value
+        self._trace.emit("input_filled", input=value, by=by)
+        self._context_values["input"] = value
+        self._run_input = io_contract.filled_task(message, value)
+        return None
+
+    def _ask_for(self, filled: Filled) -> RunResult:
+        """End the run with a question: a needed field is not known."""
+        self._missing, question = filled.missing, filled.question
+        self._trace.emit("input_missing", missing=filled.missing, question=question)
+        block = self._on_output(question)
+        if block is not None:
+            if block.startswith("HALT:"):
+                return self._finish("guardrail_halt", reason=block[5:])
+            question = ""
+        reason = f"the request does not give: {', '.join(filled.missing) or 'its fields'}"
+        if self._open:
+            return self._finish("success", output=question, reason=reason, kind=io_contract.REPLY)
+        return self._finish("verify_failed", output=question, reason=reason)
 
     def _flag_default_context_budget(self) -> None:
         """Say so when the input budget is the schema default and the model has more.
@@ -904,7 +1004,7 @@ class AgentLoop:
         if halt is not None:
             self._state.pending_cost_usd = 0.0
             raise GuardrailHalt(halt)
-        if phase == "compaction":
+        if phase in _ASIDE:
             self._trace.emit(
                 "model_call",
                 turn=self._state.turns,
@@ -913,6 +1013,7 @@ class AgentLoop:
                 inline=True,
                 system=system,
                 messages=messages,
+                **({"tools": tools} if tools else {}),
             )
         else:
             system_hash = self._trace.emit_context_system(system)
@@ -942,7 +1043,7 @@ class AgentLoop:
         self._state.model_calls += 1
         if phase == "compaction":
             self._state.compaction_calls += 1
-        else:
+        elif phase not in _ASIDE:
             self._state.turns += 1
         self._usage = self._usage + response.usage
         estimated_cost = self._router.provider.estimated_cost(
@@ -1674,334 +1775,6 @@ class AgentLoop:
         self._context.add_user(" ".join(note))
         return True
 
-    # ------------------------------------------------------------------ #
-    # Delegation — the phone line
-    # ------------------------------------------------------------------ #
-    # The decision to hand a task over is enforced here, by the runtime, and
-    # not asked of the model in the system prompt: a prompt-only "look for a
-    # specialist first" instruction is skipped by exactly the small executor
-    # models this exists to help. What the model *may* still do is choose
-    # (`model_choice`), because choosing is a judgement; whether the choice is
-    # allowed, how deep it may go, and what it may spend are not.
-    #
-    # Note on guardrails: the parent's wall-clock and turn guardrails are
-    # evaluated at turn boundaries only, so a long child run is not interrupted
-    # mid-flight. Cost is the exception — the child carries its own cap and its
-    # spend is charged back to the parent as soon as it finishes.
-
-    def _delegation_mode(self, mode: str) -> bool:
-        return self._delegation.enabled and mode in self._delegation.when
-
-    def _chain(self) -> list[str]:
-        """Harness ids root -> this run, the ancestry a child inherits."""
-        return [*self._delegation_chain, self._spec.identity]
-
-    def _cost_limit(self) -> float | None:
-        """This run's total cost ceiling, from its own max_cost guardrail."""
-        limits = [g.limit for g in self._guardrails if isinstance(g, MaxCostGuardrail)]
-        return min(limits) if limits else None
-
-    def _child_cost_cap(self) -> float | None:
-        limit = self._cost_limit()
-        if limit is None:
-            return None
-        return delegation.child_cost_cap(
-            limit - self._state.cost_usd, self._delegation.budget_share
-        )
-
-    def _peer_candidates(self) -> list[PeerCandidate]:
-        """The peer directory for this run, discovered at most once."""
-        if self._candidate_cache is None:
-            try:
-                self._candidate_cache = delegation.discover_candidates(
-                    self._spec, self._base, hive_path=self._hive_path
-                )
-            except Exception as exc:  # noqa: BLE001 - a directory fault is not a run failure
-                self._candidate_cache = []
-                self._trace.emit(
-                    "delegation_skipped",
-                    mode="directory",
-                    reason="directory_error",
-                    error=f"{type(exc).__name__}: {exc}",
-                )
-        return self._candidate_cache
-
-    def _record_referrals(
-        self, candidates: list[PeerCandidate], reason: str
-    ) -> None:
-        for candidate in candidates:
-            if candidate.harness_id in self._referred:
-                continue
-            self._referred.add(candidate.harness_id)
-            self._referrals.append(candidate.referral(reason))
-
-    def _setup_delegation_tools(self) -> None:
-        """Register ``list_peers`` and the deferred ``delegate__*`` tools.
-
-        ``list_peers`` is registered whenever delegation is enabled in
-        ``model_choice`` mode even if nothing is currently delegable: it is one
-        cheap active tool, and being able to *name* the harness that fits is
-        useful to the user even when the runtime will not spend on it.
-        """
-        if not self._delegation_mode("model_choice"):
-            return
-        candidates = self._peer_candidates()
-        list_tool = delegation.ListPeersTool(candidates)
-        list_tool.bind(self._handle_list_peers)
-        self._registry.register(list_tool, active=True)
-        self._initial_active_tools.add(list_tool.name)
-
-        child_depth = self._delegation_depth + 1
-        if child_depth > self._delegation.max_depth:
-            self._trace.emit(
-                "delegation_skipped", mode="model_choice", reason=delegation.DEPTH
-            )
-            self._sync_tool_names()
-            return
-        chain = set(self._chain())
-        peers = [
-            candidate
-            for candidate in delegation.eligible(candidates, self._delegation)
-            if candidate.harness_id not in chain
-        ]
-        for candidate in peers:
-            tool = delegation.DelegateTool(candidate)
-            tool.bind(self._handle_delegate)
-            self._registry.register(tool, active=False)
-        if peers and self._registry.get("search_tools") is None:
-            # Deferred tools are only discoverable through search_tools, and a
-            # harness that defers nothing of its own has none registered yet.
-            self._registry.register(SearchToolsTool(self._registry))
-        if not peers:
-            self._trace.emit(
-                "delegation_skipped",
-                mode="model_choice",
-                reason=delegation.BELOW_FITNESS if candidates else delegation.NO_CANDIDATES,
-            )
-        self._sync_tool_names()
-
-    def _sync_tool_names(self) -> None:
-        """Keep the allowlist guardrail aware of tools registered after init."""
-        self._state.tool_names = set(self._registry.names())
-
-    def _select_peer(self, task: str, *, mode: str) -> PeerCandidate | None:
-        candidates = self._peer_candidates()
-        if not candidates:
-            self._trace.emit(
-                "delegation_skipped", mode=mode, reason=delegation.NO_CANDIDATES
-            )
-            return None
-        selection = delegation.select_peer(
-            self._router.provider,
-            self._router.config,
-            task,
-            candidates,
-            self._delegation,
-            screen=lambda system, messages, tools: self._screen_egress(
-                system, messages, tools, f"delegation_{mode}"
-            ),
-        )
-        # The selection call is the parent's own model on the parent's own
-        # budget, so it is charged like any other turn.
-        self._state.cost_usd += selection.cost_usd
-        if selection.candidate is None:
-            self._trace.emit(
-                "delegation_skipped",
-                mode=mode,
-                reason=selection.reason,
-                candidates=[c.name for c in candidates],
-                cost_usd=selection.cost_usd,
-            )
-            self._record_referrals(candidates, selection.reason)
-            return None
-        chosen = selection.candidate
-        self._trace.emit(
-            "delegation_selected",
-            mode=mode,
-            harness=chosen.name,
-            harness_id=chosen.harness_id,
-            success_rate=round(chosen.success_rate, 3),
-            total_runs=chosen.total_runs,
-            cost_usd=selection.cost_usd,
-        )
-        return chosen
-
-    def _run_delegation(
-        self, candidate: PeerCandidate, task: str, *, mode: str
-    ) -> DelegationRecord | None:
-        """Refuse or perform one hand-off, charging what it spent to this run."""
-        child_depth = self._delegation_depth + 1
-        chain = self._chain()
-        refused = delegation.refusal(
-            candidate,
-            child_depth=child_depth,
-            chain=chain,
-            max_depth=self._delegation.max_depth,
-        )
-        if refused is not None:
-            self._trace.emit(
-                "delegation_skipped", mode=mode, reason=refused, harness=candidate.name
-            )
-            self._record_referrals([candidate], refused)
-            return None
-        cap = self._child_cost_cap()
-        if cap is not None and cap <= 0:
-            self._trace.emit(
-                "delegation_skipped",
-                mode=mode,
-                reason=delegation.BUDGET,
-                harness=candidate.name,
-            )
-            self._record_referrals([candidate], delegation.BUDGET)
-            return None
-        self._trace.emit(
-            "delegation_started",
-            mode=mode,
-            harness=candidate.name,
-            harness_id=candidate.harness_id,
-            depth=child_depth,
-            chain=chain,
-            cost_cap_usd=cap,
-        )
-        try:
-            record = delegation.delegate(
-                candidate,
-                task,
-                lineage=delegation.build_lineage(
-                    parent_run_id=self._run_id,
-                    parent_harness_id=self._spec.identity,
-                    depth=child_depth,
-                    chain=chain,
-                ),
-                cost_cap_usd=cap,
-                hive_path=self._hive_path,
-            )
-        except Exception as exc:  # noqa: BLE001 - a peer's failure is not a crash here
-            self._trace.emit(
-                "delegation_finished",
-                mode=mode,
-                harness=candidate.name,
-                status="error",
-                error=f"{type(exc).__name__}: {exc}",
-            )
-            return None
-        # The parent's cap is the user's total budget, so the child's spend is
-        # the parent's spend — visible separately as `delegated_cost_usd`.
-        self._state.cost_usd += record.cost_usd
-        self._state.delegated_cost_usd += record.cost_usd
-        self._delegations.append(record)
-        self._trace.emit(
-            "delegation_finished",
-            mode=mode,
-            harness=record.harness,
-            run_id=record.run_id,
-            status=record.status,
-            cost_usd=record.cost_usd,
-            turns=record.turns,
-            reason=record.reason,
-        )
-        return record
-
-    def _delegate_whole_task(
-        self, *, mode: str, task: str | None = None
-    ) -> RunResult | None:
-        """Select, hand over, and finish this run on the child's answer."""
-        statement = task if task is not None else self._run_input
-        candidate = self._select_peer(statement, mode=mode)
-        if candidate is None:
-            return None
-        record = self._run_delegation(candidate, statement, mode=mode)
-        if record is None:
-            return None
-        return self._finish_delegated(record)
-
-    def _finish_delegated(self, record: DelegationRecord) -> RunResult:
-        """Adopt a child's output — and grade it with *this* harness's validators.
-
-        Verification never travels with the task. The peer ran its own
-        validators on its own contract; this harness still owes its caller the
-        contract it promised, so the answer is re-verified here before it
-        counts as a success.
-        """
-        output = self._transform_output(record.output)
-        block = self._on_output(output)
-        if block is not None:
-            reason = block[5:] if block.startswith("HALT:") else block
-            # The blocked answer is not handed back: the guardrail is the
-            # last line between a peer's output and this harness's caller.
-            return self._finish(
-                "guardrail_halt",
-                output="",
-                reason=f"delegated output blocked: {reason}",
-            )
-        self._state.output = output
-        verdicts: list[VerdictResult] = []
-        if self._spec.loop.require_verification:
-            verdicts = self._verify(output)
-        if verdicts and not all(v.passed for v in verdicts):
-            status = "verify_failed"
-        elif record.status != "success":
-            # A peer that did not succeed cannot be laundered into a success by
-            # this harness's validators passing on a partial answer.
-            status = record.status
-        else:
-            status = "success"
-        reason = (
-            ""
-            if status == "success"
-            else (
-                f"delegated to '{record.harness}' (run {record.run_id}): "
-                f"{record.reason or record.status}"
-            )
-        )
-        return self._finish(
-            status,
-            output=output,
-            reason=reason,
-            verdicts=verdicts,
-            failure_kind=record.failure_kind if status == "error" else "",
-        )
-
-    def _escalate_on_verify_fail(self) -> RunResult | None:
-        """One last hand-off after this harness has exhausted its own retries."""
-        if not self._delegation_mode("on_verify_fail") or self._verify_fail_delegated:
-            return None
-        self._verify_fail_delegated = True
-        try:
-            return self._delegate_whole_task(mode="on_verify_fail")
-        except GuardrailHalt as exc:
-            return self._finish("guardrail_halt", reason=str(exc))
-
-    def _handle_delegate(
-        self, candidate: PeerCandidate, task: str
-    ) -> ToolResult:
-        """Back one ``delegate__<peer>`` tool call."""
-        record = self._run_delegation(
-            candidate, task or self._run_input, mode="model_choice"
-        )
-        if record is None:
-            return ToolResult(
-                content=(
-                    f"delegation to '{candidate.name}' was refused by the runtime "
-                    "(depth, cycle, budget, or the peer could not run). Continue "
-                    "the task yourself, or tell the user which harness would fit."
-                ),
-                is_error=True,
-            )
-        header = (
-            f"[{record.harness} run {record.run_id} finished: {record.status}, "
-            f"{record.turns} turn(s), ${record.cost_usd:.4f}]"
-        )
-        body = record.output or record.reason or "(no output)"
-        return ToolResult(
-            content=f"{header}\n{body}",
-            is_error=record.status != "success",
-        )
-
-    def _handle_list_peers(self, candidates: list[PeerCandidate]) -> ToolResult:
-        self._record_referrals(list(candidates), delegation.LISTED)
-        return ToolResult(content=delegation.render_peers(candidates))
-
     def _run_context(self, **extra: Any) -> dict[str, Any]:
         """The per-run dict handed to code tools and validators.
 
@@ -2014,6 +1787,7 @@ class AgentLoop:
         return {
             "input": self._run_input,
             "harness_dir": str(self._base),
+            "workdir": str(self._run_boundary.effective_workdir),
             "run_id": self._run_id,
             # Which harness, at which version, writing to which Hive. A tool
             # that reads the harness's own history needs all three to scope the
@@ -2023,9 +1797,7 @@ class AgentLoop:
             "harness_name": self._spec.name,
             "harness_version_hash": self._trace.version_hash,
             "hive_path": str(self._hive_path) if self._hive_path else None,
-            # Where this run came from (a fork's parent, or the harness that
-            # delegated to it). A tool that delegates onward extends this
-            # chain, which is what bounds the depth and catches a cycle.
+            # Where this run came from: a fork's parent run, when it has one.
             "lineage": self._lineage,
             "context": self._context_values,
             # A snapshot of what the run has produced so far. This is what
@@ -2061,6 +1833,35 @@ class AgentLoop:
                 run_boundary=self._run_boundary,
             ),
         ]
+
+    def _result_formats(self) -> list[Verifier]:
+        """The checks, in force now, that say what a result looks like."""
+        return [v for v in self._active_verifiers() if v.name == "output_schema"]
+
+    def _answer_note(self) -> str | None:
+        """What the model is told about answering in words, when it may."""
+        if self._only_words:
+            return WORDS_ONLY
+        return OPEN_ANSWERS if self._result_formats() else None
+
+    def _is_reply(self, output: str) -> bool:
+        """Whether ``output`` is plain words the caller said they also take.
+
+        Only a harness that declares a format can tell the two apart: without
+        one, every answer is its result and is checked as such. What follows a
+        message that filled in no input is never a result.
+        """
+        if not self._open or self._result_refused or not output.strip():
+            return False
+        if self._only_words:
+            return True
+        formats = self._result_formats()
+        return (
+            bool(formats)
+            and not io_contract.is_result_attempt(output)
+            # A format may also be a plain number or string.
+            and not all(v.validate(output, {}).passed for v in formats)
+        )
 
     def _verify(self, output: str) -> list[VerdictResult]:
         self._verification_attempts += 1
@@ -2146,7 +1947,14 @@ class AgentLoop:
         reason: str = "",
         verdicts: list[VerdictResult] | None = None,
         failure_kind: str = "",
+        kind: str = io_contract.RESULT,
     ) -> RunResult:
+        kind = kind if status == "success" else ""
+        hand_back = (
+            dict(self._hand_back.given or {})
+            if status == HANDED_BACK and self._hand_back is not None
+            else None
+        )
         duration_seconds = self._state.elapsed_seconds()
         verification = self._verification_summary(status)
         step_records = self._policy.execution_records()
@@ -2236,17 +2044,14 @@ class AgentLoop:
             compaction_calls=self._state.compaction_calls,
             cost_usd=self._state.cost_usd,
             duration_seconds=duration_seconds,
-            # The split between what this run spent itself and what it paid a
-            # peer to do. `cost_usd` above is the total, which is what the
-            # user's budget is about.
-            delegated_cost_usd=self._state.delegated_cost_usd,
-            delegations=[record.model_dump(mode="json") for record in self._delegations],
-            referrals=self._referrals,
             execution=execution.model_dump(mode="json"),
             # The answer and the judgements on it. A journal that reports a
             # run's status but not what it produced is not a complete record
             # of the run it describes.
             output=output,
+            **({"kind": kind} if kind == io_contract.REPLY else {}),
+            **({"hand_back": hand_back} if hand_back is not None else {}),
+            **({"missing": self._missing} if self._missing else {}),
             verdicts=[v.model_dump() for v in (verdicts or [])],
             artifacts=self._state.artifacts,
             # Which model(s) actually executed. A run that changed models is
@@ -2271,6 +2076,10 @@ class AgentLoop:
         return RunResult(
             status=status,
             output=output,
+            kind=kind,
+            hand_back=hand_back,
+            input=self._filled,
+            missing=list(self._missing),
             turns=self._state.turns,
             compaction_calls=self._state.compaction_calls,
             cost_usd=self._state.cost_usd,
@@ -2286,9 +2095,6 @@ class AgentLoop:
             runtime_config=self._runtime_config,
             execution=execution,
             steps=step_records,
-            delegations=list(self._delegations),
-            referrals=list(self._referrals),
-            delegated_cost_usd=self._state.delegated_cost_usd,
         )
 
     def _verification_summary(self, status: str) -> VerificationSummary:

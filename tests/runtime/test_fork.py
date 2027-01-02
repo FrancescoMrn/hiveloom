@@ -7,15 +7,16 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
-from hiveloom import fork as fork_mod
-from hiveloom import runner
 from hiveloom.errors import SpecError
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.journal import read_events, state_at_model_call
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import fork as fork_mod
+from hiveloom.runtime import runner
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 
 _VALID_SUMMARY = json.dumps(
     {"title": "Fox", "summary": "A fox jumps a dog.", "key_points": ["fox", "dog"]}
@@ -103,7 +104,7 @@ def test_fork_materialises_a_runnable_harness(tmp_path: Path):
 
 def test_fork_materialises_playbook_prompt_files(tmp_path: Path):
     harness = _harness(tmp_path)
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     construct.add_playbook(
         harness,
@@ -212,7 +213,7 @@ def test_containment_survives_the_fork_being_renamed(tmp_path: Path):
     harness, result = _failing_parent(tmp_path)
     forked = fork_mod.create_fork(result.trace_path, fork_mod.fork_target(harness, "probe"))
 
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     construct.set_value(forked.directory, "name", "something-else-entirely")
 
@@ -514,7 +515,7 @@ def test_the_two_arms_are_comparable_in_the_hive(tmp_path: Path):
 # Trust
 # --------------------------------------------------------------------------- #
 def test_a_fork_of_a_trusted_folder_inherits_trust(tmp_path: Path, monkeypatch):
-    from hiveloom import trust
+    from hiveloom.runtime.safety import trust
 
     harness, result = _failing_parent(tmp_path)
     monkeypatch.delenv("HIVELOOM_TRUST", raising=False)
@@ -528,7 +529,7 @@ def test_a_fork_of_a_trusted_folder_inherits_trust(tmp_path: Path, monkeypatch):
 
 def test_a_fork_built_from_journal_bodies_is_never_trusted(tmp_path: Path, monkeypatch):
     """A journal is a file someone can hand you; its chain proves no provenance."""
-    from hiveloom import trust
+    from hiveloom.runtime.safety import trust
 
     harness = _harness(tmp_path)
     spec_path = harness / "harness.yaml"
@@ -549,7 +550,7 @@ def test_a_fork_built_from_journal_bodies_is_never_trusted(tmp_path: Path, monke
 
 
 def test_a_fork_of_an_untrusted_folder_is_not_trusted(tmp_path: Path, monkeypatch):
-    from hiveloom import trust
+    from hiveloom.runtime.safety import trust
 
     harness, result = _failing_parent(tmp_path)
     monkeypatch.delenv("HIVELOOM_TRUST", raising=False)

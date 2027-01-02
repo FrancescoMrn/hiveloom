@@ -11,34 +11,40 @@ from __future__ import annotations
 
 import errno
 import logging
+import os
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hiveloom import __version__, confine, trust
-from hiveloom.confine import ConfinementUnavailable
-from hiveloom.context.manager import ContextManager
-from hiveloom.events import build_event_bus
-from hiveloom.guardrails.builtin import build_guardrails
+from hiveloom import __version__
+from hiveloom.errors import SpecError
+from hiveloom.harness.package import resolve_trace_dir
 from hiveloom.logging.trace import TraceWriter, spec_version_hash
-from hiveloom.loop.agent_loop import AgentLoop, RunResult
-from hiveloom.loop.control import RunControl
 from hiveloom.models.provider import ModelConfig as ProviderModelConfig
 from hiveloom.models.provider import ModelProvider
 from hiveloom.models.router import ModelRouter
-from hiveloom.package import resolve_trace_dir
-from hiveloom.playbooks import PlaybookManager, load_playbooks
-from hiveloom.private import RunBoundary
-from hiveloom.skills import load_skills
+from hiveloom.runtime.context.manager import ContextManager
+from hiveloom.runtime.events import build_event_bus
+from hiveloom.runtime.guardrails.builtin import build_guardrails
+from hiveloom.runtime.handback import HANDED_BACK, HandBackTool, Peer
+from hiveloom.runtime.intake import Intake
+from hiveloom.runtime.loop.agent_loop import AgentLoop, RunResult
+from hiveloom.runtime.loop.control import RunControl
+from hiveloom.runtime.playbooks import PlaybookManager, load_playbooks
+from hiveloom.runtime.safety import confine, trust
+from hiveloom.runtime.safety.confine import ConfinementUnavailable
+from hiveloom.runtime.safety.private import RunBoundary
+from hiveloom.runtime.skills import load_skills
+from hiveloom.spec import io_contract
 from hiveloom.spec.loader import harness_path, load_spec, resolve_hooks, spec_warnings
 from hiveloom.tools.registry import build_registry
 from hiveloom.verify.builtin import build_verifiers
 
 if TYPE_CHECKING:
-    from hiveloom.generate.llm import StrongModel
+    from hiveloom.harness.generate.llm import StrongModel
 from hiveloom.spec.schema import HarnessSpec, SequentialStep
 
 log = logging.getLogger(__name__)
@@ -132,7 +138,7 @@ def new_run_id() -> str:
 
     Public because pre-allocation is how a caller addresses a run *while it is
     still going*: announce the id, hand :func:`run_harness` the same id and a
-    :class:`~hiveloom.loop.control.RunControl`, and stop/steer/model-switch
+    :class:`~hiveloom.runtime.loop.control.RunControl`, and stop/steer/model-switch
     calls have somewhere to land before the first model call returns.
     """
     return f"run_{uuid.uuid4().hex[:16]}"
@@ -152,6 +158,22 @@ def validate_run_id(value: str) -> str:
 _new_run_id = new_run_id
 
 
+def _check_input(spec: HarnessSpec, base: Path, run_input: str, expect: str) -> bool:
+    """Refuse input the harness does not take. True when it is plain words that
+    the caller lets the run turn into its fields."""
+    schema = io_contract.input_schema(spec, base)
+    if schema is None:
+        return False
+    value = io_contract.parse_output(run_input)
+    try:
+        io_contract.validate_input(run_input if value is None else value, schema)
+    except io_contract.InputSchemaError as exc:
+        if expect == io_contract.EXPECT_ANY and not io_contract.is_result_attempt(run_input):
+            return True
+        raise SpecError(str(exc)) from exc
+    return False
+
+
 def dry_run(
     harness_dir: str | Path,
     input_value: str | None = None,
@@ -161,6 +183,8 @@ def dry_run(
     model_override: str | None = None,
     provider_override: str | None = None,
     approve_trust=None,
+    check_input: bool = False,
+    expect: str = io_contract.EXPECT_RESULT,
 ) -> dict[str, Any]:
     """Assemble the first model call without calling the model provider.
 
@@ -182,6 +206,11 @@ def dry_run(
     try:
         history, run_input = _resolve_conversation(
             base, input_value, conversation, literal_input=literal_input
+        )
+        fills_input = (
+            check_input
+            and conversation is None
+            and _check_input(spec, base, run_input, expect)
         )
 
         from hiveloom.models.provider import _estimate_messages_tokens
@@ -247,6 +276,8 @@ def dry_run(
             "warnings": spec_warnings(spec),
             "system": system,
             "messages": messages,
+            # Plain words: a real run first turns them into the input_schema's fields.
+            "fills_input": fills_input,
             "tools": registry.anthropic_payload(),
             "steps": step_plan,
             "estimated_input_tokens": _estimate_messages_tokens(system, messages),
@@ -287,6 +318,14 @@ def run_harness(
     approve_network: Callable[[str], bool] | None = None,
     cost_cap_usd: float | None = None,
     tool_policy: Any = None,
+    execution_mode: str | None = None,
+    workdir: str | Path | None = None,
+    case_input: str | None = None,
+    private_paths: Sequence[str | Path] = (),
+    check_input: bool = False,
+    expect: str = io_contract.EXPECT_RESULT,
+    hand_back_to: Sequence[Peer] | None = None,
+    fill_input: bool = False,
 ) -> RunResult:
     """Run a harness end to end and return the :class:`RunResult`.
 
@@ -315,7 +354,7 @@ def run_harness(
     is a test seam: when given, auto-propose uses it instead of resolving one
     (so tests never need ``ANTHROPIC_API_KEY``).
 
-    ``control`` is an optional :class:`hiveloom.loop.control.RunControl`: a
+    ``control`` is an optional :class:`hiveloom.runtime.loop.control.RunControl`: a
     thread-safe channel the caller keeps to stop the run gracefully or inject
     steering messages, both consumed at the loop's next turn boundary.
     ``run_id`` lets the caller pre-allocate the id (so it can be announced to
@@ -334,33 +373,74 @@ def run_harness(
     conversation from a parent run's journal is seeded verbatim and **no new
     task statement is appended**, because the seeded thread already ends where
     the parent was. This is what ``hiveloom run <fork> --resume`` passes; see
-    :mod:`hiveloom.fork`. ``lineage`` is the accompanying provenance record
+    :mod:`hiveloom.runtime.fork`. ``lineage`` is the accompanying provenance record
     (parent run id, journal seq) written into ``run_started``.
 
     ``cost_cap_usd`` installs one extra ``max_cost_usd`` guardrail for this run
     only, on top of whatever the spec declares. It never mutates the spec — the
     harness's own cap is the user's decision and stays the user's decision —
-    and, being additive, it can only ever make a run cheaper. This is how a
-    delegated child is confined to a share of its parent's remaining budget
-    (see :mod:`hiveloom.delegation`).
+    and, being additive, it can only ever make a run cheaper. This is how
+    ``bootstrap`` and research confine one run to a share of their own budget.
 
     ``tool_policy`` (an object with ``apply(registry)``) adjusts the built tool
     registry before the run starts, and may only tighten it: a research
     program's execution policy uses it to deny tools or replace them with
-    recorded results (see :mod:`hiveloom.research.execution`).
+    recorded results (see :mod:`hiveloom.evolve.research.execution`).
 
     ``approve_network`` is the run-scoped decision point for an undeclared
     ``http_get`` hostname. It receives only the normalized hostname and returns
     true to allow that host for the rest of this run. Without a callback the
     request fails closed; interactive CLI runs supply the operator prompt.
 
+    ``case_input`` is the text that reproduces this run on its own, for the
+    living dataset autopilot improves from. It defaults to the task statement;
+    a caller passes it when that is not enough (a later turn of a conversation),
+    or ``""`` when nothing would be (the run read an uploaded file).
+
+    ``check_input`` refuses an ``input_value`` that does not satisfy the
+    harness's ``input_schema`` before anything runs. ``hiveloom serve`` checks
+    its callers' input itself, so this is for direct ones. With ``expect="any"``
+    words are not refused but filled in, as with ``fill_input``.
+
+    ``fill_input`` says the message is plain words. When the harness has an
+    ``input_schema``, one short model call first turns them into its fields
+    (:mod:`hiveloom.runtime.intake`): the result's ``input``. When a needed
+    field is not given the run ends with a question, and ``missing`` names it.
+
+    ``expect`` is what the caller takes as an answer. ``"result"`` (default):
+    only the output the harness declares. ``"any"``: when the harness has an
+    ``output_schema``, also plain words, for a message that is a question or
+    cannot be turned into a result. Words are a success of ``kind`` ``"reply"``
+    and skip the validators, which judge results; guardrails apply to both.
+    Anything that looks like a result is checked as one, and once one was
+    refused only a result can end the run.
+
+    ``hand_back_to`` lists the other harnesses that could take this task. It
+    gives the model one more tool to return a task that is not its own, which
+    ends the run as ``handed_back`` (:mod:`hiveloom.runtime.handback`). The
+    caller decides what happens then; ``hiveloom serve`` does, for a project.
+
+    ``private_paths`` adds the caller's own state to what this run's tools and
+    subprocesses may not reach (see :mod:`hiveloom.runtime.safety.private`).
+
     ``literal_input`` skips the input-names-a-file convenience — see
     :func:`_resolve_input`. It is required when the input comes from an
-    untrusted caller (``hiveloom serve`` and the HTTP control plane): over
-    HTTP, treating any caller-supplied string that happens to name a file on
-    the server as "read this file" would be an arbitrary file read, so those
-    ``input`` fields are always literal text.
+    untrusted caller (``hiveloom serve``): over HTTP, treating any
+    caller-supplied string that happens to name a file on the server as "read
+    this file" would be an arbitrary file read, so those ``input`` fields are
+    always literal text.
     """
+    effective_mode = (
+        execution_mode or os.environ.get("HIVELOOM_EXECUTION_MODE") or "local"
+    ).strip().lower()
+    if effective_mode not in ("local", "cloud_managed", "ephemeral"):
+        raise SpecError(
+            f"invalid execution_mode {effective_mode!r}; expected 'local', "
+            "'cloud_managed', or 'ephemeral'"
+        )
+    if expect not in io_contract.EXPECTS:
+        raise ValueError(f"expect must be one of {', '.join(io_contract.EXPECTS)}")
+
     yaml_path = harness_path(harness_dir)
     base = yaml_path.parent
     trust.ensure_trusted(base, approve_trust)
@@ -389,16 +469,34 @@ def run_harness(
         history, run_input = _resolve_conversation(
             base, input_value, conversation, literal_input=literal_input
         )
+        if check_input and conversation is None:
+            fill_input = _check_input(spec, base, run_input, expect) or fill_input
     # Resolve caller overrides exactly once, before any component is built.
     # Every path-sensitive component receives this same effective boundary.
     run_boundary = RunBoundary.resolve(
-        base, spec, trace_dir=trace_dir, hive_path=hive_path
+        base,
+        spec,
+        trace_dir=trace_dir,
+        hive_path=hive_path,
+        workdir=workdir,
+        private_paths=private_paths,
     )
+    if (
+        run_boundary.effective_workdir != base
+        and spec.skills
+        and (base / "skills").is_dir()
+        and not (run_boundary.effective_workdir / "skills").exists()
+    ):
+        import shutil
+
+        shutil.copytree(base / "skills", run_boundary.effective_workdir / "skills")
     registry = build_registry(spec, base, run_boundary=run_boundary)
     if tool_policy is not None:
-        # A research execution policy (hiveloom.research.execution) may only
+        # A research execution policy (hiveloom.evolve.research.execution) may only
         # tighten the tool set: deny a tool or swap it for recorded results.
         tool_policy.apply(registry)
+    if hand_back_to is not None:
+        registry.register(HandBackTool(hand_back_to))
     # An explicitly required process sandbox is checked before any paid model
     # turn. The default `auto` policy is opportunistic and never blocks a run.
     gap = confine.unavailable_reason(spec.confinement)
@@ -413,7 +511,7 @@ def run_harness(
         if cost_cap_usd is not None:
             # Appended, never substituted: a caller-supplied cap tightens the
             # run, it does not replace the spec's frozen safety layer.
-            from hiveloom.guardrails.builtin import MaxCostGuardrail
+            from hiveloom.runtime.guardrails.builtin import MaxCostGuardrail
 
             guardrails.append(MaxCostGuardrail(cost_cap_usd))
         verifiers = build_verifiers(spec, base, run_boundary=run_boundary)
@@ -490,6 +588,8 @@ def run_harness(
             hive_path=hive_path,
             run_boundary=run_boundary,
             approve_network=approve_network,
+            expect=expect,
+            intake=Intake.of(spec, base) if fill_input else None,
         )
         result = loop.run()
     finally:
@@ -497,10 +597,17 @@ def run_harness(
         if router is not None:
             router.close()
 
-    if ingest:
+    if ingest and effective_mode != "ephemeral":
         indexed = _ingest_trace(trace.path, hive_path)
-        if indexed:
-            # Auto-propose needs this run ingested before it can count the failure.
+        if indexed and (result.status == HANDED_BACK or result.missing):
+            # Nothing to learn about this harness: the task was not its own, or
+            # the request did not say enough to start on it.
+            _apply_trace_retention(spec, trace.path, hive_path)
+        elif indexed and effective_mode == "local":
+            # Auto-propose, reflection, harvesting, and local detached autopilot
+            # workers run only in standalone 'local' mode, the default. In
+            # 'cloud_managed' and 'ephemeral' the host that set the mode pulls
+            # traces and schedules autopilot cycles itself.
             _maybe_auto_propose(
                 spec, base, result, hive_path, strong_model=strong_model, context=context
             )
@@ -515,6 +622,21 @@ def run_harness(
                 context=context,
                 strong_model=strong_model,
             )
+            from hiveloom.evolve.autopilot.harvest import maybe_harvest_run
+            from hiveloom.evolve.autopilot.worker import maybe_autopilot_tick
+
+            case = run_input if case_input is None else case_input
+            maybe_harvest_run(
+                spec,
+                base,
+                # With the fields it was turned into, so a replay starts from them.
+                io_contract.filled_task(case, result.input) if case else case,
+                result,
+                context=context,
+            )
+            maybe_autopilot_tick(spec, base, hive_path=hive_path, context=context)
+            _apply_trace_retention(spec, trace.path, hive_path)
+        elif indexed and effective_mode == "cloud_managed":
             _apply_trace_retention(spec, trace.path, hive_path)
     return result
 
@@ -599,7 +721,7 @@ def _maybe_auto_propose(
 
         from hiveloom.evolve.analyzer import analyze
         from hiveloom.evolve.proposals import create_proposal, last_auto_proposal_at
-        from hiveloom.generate.llm import build_strong_model
+        from hiveloom.harness.generate.llm import build_strong_model
         from hiveloom.logging.hive import Hive
 
         with Hive(hive_path) as hive:
@@ -665,10 +787,11 @@ def _maybe_auto_propose(
 
 
 def run_result_payload(result: RunResult) -> dict[str, Any]:
-    """The JSON shape of a completed run, shared by the CLI and the HTTP control plane.
+    """The JSON shape of a completed run, shared by the CLI and the HTTP server.
 
     ``ok`` reflects only ``status == "success"`` — ``verify_failed``,
-    ``guardrail_halt``, ``step_failed``, ``max_turns``, ``truncated``, ``stopped``, and ``error``
+    ``guardrail_halt``, ``step_failed``, ``max_turns``, ``truncated``, ``stopped``,
+    ``handed_back``, and ``error``
     are all completed runs reported here, not raised exceptions, so both
     callers can never diverge on what a finished run looks like.
     """
@@ -676,6 +799,10 @@ def run_result_payload(result: RunResult) -> dict[str, Any]:
         "ok": result.status == "success",
         "status": result.status,
         "output": result.output,
+        "kind": getattr(result, "kind", "") or None,
+        "hand_back": getattr(result, "hand_back", None),
+        "input": getattr(result, "input", None),
+        "missing": list(getattr(result, "missing", [])),
         "turns": result.turns,
         "compaction_calls": getattr(result, "compaction_calls", 0),
         "cost_usd": result.cost_usd,
@@ -687,6 +814,12 @@ def run_result_payload(result: RunResult) -> dict[str, Any]:
             result.execution.cost_source
             if getattr(result, "execution", None) is not None
             else "none"
+        ),
+        # Every model call of the run added up; `provider_calls` has each one.
+        "usage": (
+            result.execution.usage.model_dump(mode="json")
+            if getattr(result, "execution", None) is not None
+            else {}
         ),
         "duration_seconds": result.duration_seconds,
         "run_id": result.run_id,
@@ -704,15 +837,6 @@ def run_result_payload(result: RunResult) -> dict[str, Any]:
         # Structural fakes and 1.0-era embedding adapters may still return the
         # pre-override result shape. Keep that additive transition readable.
         "runtime_config": getattr(result, "runtime_config", {}),
-        # Delegation receipts: what this run handed to a peer, what that cost,
-        # and which peers it could only refer. Absent on a 1.0-era result
-        # shape, hence the defensive reads.
-        "delegations": [
-            record.model_dump(mode="json")
-            for record in getattr(result, "delegations", [])
-        ],
-        "referrals": list(getattr(result, "referrals", [])),
-        "delegated_cost_usd": getattr(result, "delegated_cost_usd", 0.0),
         "execution": (
             result.execution.model_dump(mode="json")
             if getattr(result, "execution", None) is not None

@@ -15,13 +15,14 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
-from hiveloom import runner
-from hiveloom.loop.control import RunControl
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.loop.control import RunControl
 from hiveloom.serve import HarnessServer
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 
 _VALID_SUMMARY = json.dumps(
     {"title": "Fox", "summary": "A fox jumps a dog.", "key_points": ["fox", "dog"]}

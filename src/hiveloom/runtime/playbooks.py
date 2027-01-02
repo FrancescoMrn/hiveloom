@@ -168,8 +168,8 @@ class PlaybookManager:
         if current is None or self._registry is None or current.ref.tools is None:
             return
         # switch_playbook always survives: a mode the model cannot leave is a
-        # trap, not a mode.
-        keep = set(current.ref.tools) | {"switch_playbook"}
+        # trap, not a mode. So does the way back to the router, if there is one.
+        keep = set(current.ref.tools) | {"switch_playbook", "hand_back"}
         self._registry.set_active([n for n in self._registry.names() if n in keep])
 
     # ------------------------------------------------------------------ #

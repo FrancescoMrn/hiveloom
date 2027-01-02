@@ -7,12 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, ext, runner
-from hiveloom.context.manager import CompactionMethod, ContextManager
+from hiveloom import ext
 from hiveloom.errors import SpecError
-from hiveloom.events import EventBus, build_event_bus
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.models.openai_compat import normalize_openai_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.context.manager import CompactionMethod, ContextManager
+from hiveloom.runtime.events import EventBus, build_event_bus
 from hiveloom.spec.loader import load_spec, validate_harness
 from hiveloom.spec.schema import CompactionConfig, HarnessSpec, LoopConfig
 from hiveloom.tools.registry import Tool, ToolResult, build_registry
@@ -359,7 +361,7 @@ def test_registered_builtin_hook_via_spec(harness_dir: Path):
 # Policies
 # --------------------------------------------------------------------------- #
 def test_extension_policy_with_nudge(harness_dir: Path):
-    from hiveloom.loop.policies import LoopPolicy
+    from hiveloom.runtime.loop.policies import LoopPolicy
 
     class ReflexionPolicy(LoopPolicy):
         name = "reflexion"
@@ -417,7 +419,7 @@ def test_loop_config_extra_field_forbidden():
 
 
 def test_build_policy_ignores_params_for_backward_compatibility():
-    from hiveloom.loop.policies import build_policy
+    from hiveloom.runtime.loop.policies import build_policy
 
     assert build_policy("react", {"steps": ["a", "b"]}).name == "react"
     assert build_policy("plan_then_act", {"steps": ["a", "b"]}).name == "plan_then_act"

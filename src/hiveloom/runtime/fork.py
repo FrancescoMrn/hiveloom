@@ -52,8 +52,6 @@ from typing import Any
 
 import yaml
 
-from hiveloom.context.notes import NOTE_NAME_RE, NOTES_INHERITED_DIR
-from hiveloom.context.spill import _write_private, handles_in_messages
 from hiveloom.errors import SpecError
 from hiveloom.logging.journal import (
     ContextState,
@@ -61,6 +59,8 @@ from hiveloom.logging.journal import (
     state_at_model_call,
     verify_chain,
 )
+from hiveloom.runtime.context.notes import NOTE_NAME_RE, NOTES_INHERITED_DIR
+from hiveloom.runtime.context.spill import _write_private, handles_in_messages
 from hiveloom.spec.loader import atomic_write_text
 from hiveloom.spec.schema import LoggingConfig
 
@@ -772,7 +772,7 @@ def _inherit_trust(source: Path | None, snapshot: dict[str, Any], target: Path) 
     """
     if source is None or snapshot.get("contents"):
         return False
-    from hiveloom import trust
+    from hiveloom.runtime.safety import trust
 
     if not trust.is_trusted(source):
         return False
@@ -794,7 +794,7 @@ def _apply_model_override(
     if not model and not provider:
         return None
 
-    from hiveloom import construct
+    from hiveloom.harness import construct
     from hiveloom.spec.loader import load_spec
 
     spec = load_spec(target / "harness.yaml")

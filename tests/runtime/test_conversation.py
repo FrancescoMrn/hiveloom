@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import runner
 from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
 
 THREAD = [
     {"role": "user", "content": "Quanti utenti dormienti abbiamo?"},
@@ -127,7 +127,7 @@ def test_dry_run_assembles_the_whole_thread(harness_dir: Path):
 # --------------------------------------------------------------------------- #
 def test_seeded_history_is_not_pinned_against_compaction(harness_dir: Path):
     """History is the first thing reclaimed; the task statement is newest."""
-    from hiveloom.context.manager import ContextManager
+    from hiveloom.runtime.context.manager import ContextManager
     from hiveloom.spec.loader import load_spec
 
     spec = load_spec(harness_dir / "harness.yaml")

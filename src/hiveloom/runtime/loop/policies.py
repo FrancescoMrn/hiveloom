@@ -1,6 +1,6 @@
 """Loop policies: pluggable strategies for how the agent loop is driven.
 
-A policy hooks two points of :class:`~hiveloom.loop.agent_loop.AgentLoop`:
+A policy hooks two points of :class:`~hiveloom.runtime.loop.agent_loop.AgentLoop`:
 
 * :meth:`LoopPolicy.on_run_start` — runs once before the main loop (e.g. a
   planning turn);
@@ -21,12 +21,12 @@ import hashlib
 from typing import TYPE_CHECKING, Any
 
 from hiveloom import ext
-from hiveloom.execution import StepExecutionRecord
 from hiveloom.models.provider import ModelResponse
+from hiveloom.runtime.execution import StepExecutionRecord
 from hiveloom.spec.schema import SequentialStep
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard, typing only
-    from hiveloom.loop.agent_loop import AgentLoop
+    from hiveloom.runtime.loop.agent_loop import AgentLoop
 
 
 class LoopPolicy:

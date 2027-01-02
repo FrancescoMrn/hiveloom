@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from hiveloom import construct, runner
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 from hiveloom.tools.registry import Artifact, ToolResult
 
 CHART_TOOL = '''
@@ -145,7 +146,7 @@ def test_run_result_payload_carries_artifacts(tmp_path: Path):
 # Guardrail visibility + validation
 # --------------------------------------------------------------------------- #
 def test_guardrails_can_see_collected_artifacts(tmp_path: Path):
-    from hiveloom.guardrails.base import RunState
+    from hiveloom.runtime.guardrails.base import RunState
 
     state = RunState()
     state.artifacts.append({"kind": "proposal", "data": {"n": 2}, "tool": "propose"})
