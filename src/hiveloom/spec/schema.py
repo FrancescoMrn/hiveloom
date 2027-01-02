@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -22,13 +23,15 @@ from pydantic import (
     ConfigDict,
     Discriminator,
     Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
     Tag,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
-from hiveloom import catalog
+from hiveloom.harness import catalog
 from hiveloom.models.reasoning import ReasoningLevel
 
 
@@ -116,6 +119,14 @@ class CodeToolRef(_CodeRef):
         default=None,
         description="If true, inactive until activated via search_tools (see BuiltinToolRef).",
     )
+    confined: bool | None = Field(
+        default=None,
+        description=(
+            "If true, execute this code tool out-of-process via OS confinement "
+            "(scrubbed environment, network disabled, runtime-private state masked) "
+            "instead of importing and calling it inside the hiveloom process."
+        ),
+    )
 
 
 class BuiltinGuardrailRef(_BuiltinRef):
@@ -145,7 +156,7 @@ class CodeValidatorRef(_CodeRef):
 
 
 def _check_event_name(value: str) -> str:
-    from hiveloom.events import EVENTS
+    from hiveloom.runtime.events import EVENTS
 
     if value not in EVENTS:
         raise ValueError(f"unknown event '{value}' (valid: {', '.join(EVENTS)})")
@@ -162,7 +173,9 @@ class BuiltinHookRef(_BuiltinRef):
     _catalog = catalog.BUILTIN_HOOKS
     _kind = "hook"
 
-    event: str = Field(description="Lifecycle event to handle (see hiveloom.events.EVENTS).")
+    event: str = Field(
+        description="Lifecycle event to handle (see hiveloom.runtime.events.EVENTS)."
+    )
 
     _check_event = field_validator("event")(_check_event_name)
 
@@ -170,7 +183,9 @@ class BuiltinHookRef(_BuiltinRef):
 class CodeHookRef(_CodeRef):
     """A code-hook event handler attached to a lifecycle event."""
 
-    event: str = Field(description="Lifecycle event to handle (see hiveloom.events.EVENTS).")
+    event: str = Field(
+        description="Lifecycle event to handle (see hiveloom.runtime.events.EVENTS)."
+    )
     description: str | None = Field(default=None, description="Optional human note.")
 
     _check_event = field_validator("event")(_check_event_name)
@@ -554,7 +569,7 @@ class ToolResultsConfig(BaseModel):
     Above ``max_inline_bytes`` a result is written whole to run-private storage
     and replaced in context by a head/tail preview plus an opaque handle; the
     ``read_tool_result``/``search_tool_result`` tools appear automatically at
-    the first spill and read it back. See :mod:`hiveloom.context.spill`.
+    the first spill and read it back. See :mod:`hiveloom.runtime.context.spill`.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1253,7 +1268,7 @@ class ConfinementConfig(BaseModel):
 
     Applies to the ``shell`` tool and the ``command_succeeds`` validator — the
     two builtins that start a subprocess. Frozen from evolution: a harness may
-    not loosen its own containment. See :mod:`hiveloom.confine`.
+    not loosen its own containment. See :mod:`hiveloom.runtime.safety.confine`.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1351,7 +1366,7 @@ class EgressConfig(BaseModel):
 
     Defence in depth behind capability and destination scoping: pattern matching
     cannot recognise arbitrary sensitive text, so this catches credentials and
-    explicitly configured data, not secrets in general. See :mod:`hiveloom.egress`.
+    explicitly configured data, not secrets in general. See :mod:`hiveloom.runtime.safety.egress`.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1379,86 +1394,6 @@ class EgressConfig(BaseModel):
             "from the provider request."
         ),
     )
-
-
-class DelegationConfig(BaseModel):
-    """A phone line for every harness: hand a task to a fitter peer.
-
-    The harness's ``model`` is the user's choice and never changes (it is in
-    :data:`ALWAYS_FROZEN`). Delegation is the other axis: at run time a harness
-    may look for a peer that is *more specific* or has *better measured odds*
-    on the Hive, hand the task to it, and verify the answer with its own
-    validators — or, when nothing qualifies automatically, refer the user to
-    the peer that would fit.
-
-    Enforcement lives in the runtime, not in the prompt: a model asked nicely
-    to "look for a specialist first" will skip it. The ``when`` modes are
-    executed by the loop.
-
-    Not frozen from evolution: which peers a harness reaches for, and how
-    strict it is about their fitness, is exactly the kind of tuning evidence
-    should drive. What evolution can never do is change the model.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    enabled: bool = Field(
-        default=False,
-        description="Whether this harness may hand work to peer harnesses at all.",
-    )
-    directory: Literal["local"] = Field(
-        default="local",
-        description=(
-            "Where peers are discovered. 'local' is this machine's harness "
-            "registry (`hiveloom registry add`). A remote MCP switchboard is a "
-            "documented follow-up, not implemented."
-        ),
-    )
-    when: list[Literal["on_start", "on_verify_fail", "model_choice"]] = Field(
-        default_factory=lambda: ["model_choice"],
-        description=(
-            "Modes: 'on_start' selects a peer before the first model turn; "
-            "'on_verify_fail' tries the best peer once after verification has "
-            "exhausted its retries; 'model_choice' offers a delegate__<peer> "
-            "tool per eligible peer so the model can hand off mid-run."
-        ),
-    )
-    min_peer_success_rate: float = Field(
-        default=0.0, ge=0.0, le=1.0,
-        description=(
-            "Measured Hive success rate a peer must reach to be chosen "
-            "automatically. Peers below it are never auto-selected, but may "
-            "still be reported as referrals."
-        ),
-    )
-    min_peer_runs: int = Field(
-        default=0, ge=0,
-        description=(
-            "Hive runs a peer needs before its fitness counts. A peer with "
-            "fewer is treated as unmeasured, never as good."
-        ),
-    )
-    max_depth: int = Field(
-        default=2, ge=1, le=5,
-        description="How many delegation hops a chain may take before it is refused.",
-    )
-    budget_share: float = Field(
-        default=0.5, ge=0.0, le=1.0,
-        description=(
-            "Fraction of the parent's REMAINING max_cost_usd budget a child "
-            "run may spend. The child's cost counts against the parent's cap."
-        ),
-    )
-    exclude: list[str] = Field(
-        default_factory=list,
-        description="Harness names this harness must never delegate to.",
-    )
-
-    @model_validator(mode="after")
-    def _unique_modes(self) -> DelegationConfig:
-        if len(set(self.when)) != len(self.when):
-            raise ValueError("delegation.when must not repeat a mode")
-        return self
 
 
 class LoggingConfig(BaseModel):
@@ -1532,11 +1467,26 @@ def _default_mutable() -> list[str]:
         # one changes what the model is told without touching a capability, and
         # the budgets around it stay frozen (see ALWAYS_FROZEN below).
         "memory.entries",
-        # Which peers this harness reaches for, and how strict it is about
-        # their measured fitness, is evidence-driven tuning. The executor
-        # model stays frozen (ALWAYS_FROZEN) either way.
-        "delegation",
     ]
+
+
+#: Full structural scaffolding set enabled on self-improving / bootstrapped
+#: harnesses. Excludes frozen safety and reward-signal paths (`verify`,
+#: `guardrails`, `model`, `confinement`, `egress`, `logging.redact`, etc.).
+SCAFFOLDING_MUTABLE: tuple[str, ...] = (
+    "system_prompt",
+    "loop.max_turns",
+    "loop.policy",
+    "loop.steps",
+    "loop.on_tool_error",
+    "context.strategy",
+    "context.compaction",
+    "context.tool_results",
+    "tools",
+    "skills",
+    "playbooks",
+    "memory.entries",
+)
 
 
 def _default_frozen() -> list[str]:
@@ -1756,6 +1706,113 @@ class MetricObjective(BaseModel):
         return self
 
 
+AutopilotMode = Literal["manual", "auto_declarative", "auto_confirmed"]
+
+
+class AutopilotConfig(BaseModel):
+    """Opt-in autonomous self-improvement lifecycle (harvest, optimize, promote, rollback).
+
+    Frozen from evolution (`ALWAYS_FROZEN`) so a harness can never widen its own
+    autonomy tier, spend ceiling, or rollback guards.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=False,
+        description="Continuously harvest usage runs and trigger background optimization.",
+    )
+    mode: AutopilotMode = Field(
+        default="auto_confirmed",
+        description=(
+            "Promotion policy when a background cycle confirms an improvement on the "
+            "working split and passes the sealed regression holdout: 'manual' queues a "
+            "proposal for human apply; 'auto_declarative' auto-promotes YAML, skill, "
+            "playbook, and memory wins while leaving Python files queued; "
+            "'auto_confirmed' also auto-promotes confined Python helpers under "
+            "tools/confined/*.py."
+        ),
+    )
+    min_runs: int = Field(
+        default=8,
+        ge=1,
+        le=10_000,
+        description="Minimum live runs of the current version before a cycle triggers.",
+    )
+    min_failures: int = Field(
+        default=2,
+        ge=1,
+        le=10_000,
+        description="Failing runs of the current version that immediately qualify a cycle.",
+    )
+    min_friction_events: int = Field(
+        default=4,
+        ge=1,
+        le=10_000,
+        description="Recovered friction events of the current version that qualify a cycle.",
+    )
+    cooldown_minutes: float = Field(
+        default=15.0,
+        ge=1.0,
+        description="Minimum gap in minutes between autopilot optimization cycles.",
+    )
+    max_usd_per_cycle: float = Field(
+        default=1.0,
+        gt=0,
+        le=100.0,
+        description="Maximum USD budget for a single autopilot research cycle.",
+    )
+    max_total_usd: float = Field(
+        default=10.0,
+        gt=0,
+        le=1000.0,
+        description="Cumulative USD spend ceiling across all autopilot cycles for this harness.",
+    )
+    rounds_per_cycle: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description="Maximum research rounds per autopilot optimization cycle.",
+    )
+    director_model: str | None = Field(
+        default=None,
+        description="Optional provider/model-id override for the autopilot research director.",
+    )
+    tool_modes: dict[str, Literal["allow", "sandbox", "replay", "deny"]] = Field(
+        default_factory=dict,
+        description=(
+            "Per-tool execution mode during autopilot optimization cycles "
+            "(allow | sandbox | replay | deny). Unlisted effectful tools default "
+            "to replay when recorded, otherwise deny."
+        ),
+    )
+    max_working_cases: int = Field(
+        default=48,
+        ge=2,
+        le=500,
+        description="Maximum cases retained in the living working dataset.",
+    )
+    max_regression_cases: int = Field(
+        default=32,
+        ge=1,
+        le=500,
+        description="Maximum cases retained in the sealed regression dataset.",
+    )
+    auto_rollback: bool = Field(
+        default=True,
+        description=(
+            "Automatically revert an autopilot-promoted version if subsequent live runs "
+            "show a statistically significant regression."
+        ),
+    )
+    rollback_window_runs: int = Field(
+        default=8,
+        ge=2,
+        le=500,
+        description="Live runs of an auto-promoted version needed before checking regression.",
+    )
+
+
 class EvolutionConfig(BaseModel):
     """What the evolver may and may not change."""
 
@@ -1796,6 +1853,13 @@ class EvolutionConfig(BaseModel):
             "to evolution. Objective policy is frozen from evolution."
         ),
     )
+    autopilot: AutopilotConfig = Field(
+        default_factory=AutopilotConfig,
+        description=(
+            "Opt-in continuous usage harvesting, background research optimization, "
+            "guarded auto-promotion, and live auto-rollback. Frozen from evolution."
+        ),
+    )
 
     @model_validator(mode="after")
     def _unique_objective_metrics(self) -> EvolutionConfig:
@@ -1816,7 +1880,7 @@ class EvolutionConfig(BaseModel):
 # boundary with guardrails themselves. `mcp_servers` is the same risk class as
 # `extensions` (arbitrary local exec / arbitrary network endpoint).
 # `evolution.auto_propose` is its own paid, post-run trigger — a harness must
-# never be able to enable that trigger via evolution itself (docs/spec.md
+# never be able to enable that trigger via evolution itself (docs/task-confinement.md
 # documents it as never mutable; this is what makes that claim true).
 # `evolution.trace_excerpts` controls which private journal evidence can reach
 # the proposing model, so evolution cannot widen its own evidence boundary.
@@ -1837,6 +1901,7 @@ ALWAYS_FROZEN: tuple[str, ...] = (
     "guardrails",
     "model",
     "logging.redact",
+    "input_schema",
     "extensions",
     "hooks",
     "mcp_servers",
@@ -1844,6 +1909,7 @@ ALWAYS_FROZEN: tuple[str, ...] = (
     "evolution.reflect",
     "evolution.trace_excerpts",
     "evolution.objectives",
+    "evolution.autopilot",
     "confinement",
     "egress",
     "memory.enabled",
@@ -1876,6 +1942,76 @@ PLAYBOOK_FROZEN_FIELDS: tuple[str, ...] = (
 # --------------------------------------------------------------------------- #
 # Top-level spec
 # --------------------------------------------------------------------------- #
+#: Top-level fields earlier releases wrote and this one no longer has. A document
+#: that names one still loads; the field is dropped and never written back.
+RETIRED_FIELDS: tuple[str, ...] = ("delegation",)
+
+
+def is_retired_path(path: Any) -> bool:
+    """Whether a dotted spec path addresses a retired field."""
+    return isinstance(path, str) and path.split(".", 1)[0] in RETIRED_FIELDS
+
+
+@dataclass(frozen=True)
+class RetiredFields:
+    """What a loaded document said about :data:`RETIRED_FIELDS`."""
+
+    #: Retired blocks that were switched on, so dropping them changed behavior.
+    enabled: tuple[str, ...] = ()
+    #: ``evolution.mutable`` / ``evolution.frozen`` exactly as written, when the
+    #: document listed them.
+    evolution: dict[str, list[Any]] = field(default_factory=dict)
+
+
+def _retired_fields(raw: Any) -> RetiredFields | None:
+    if not isinstance(raw, dict):
+        return None
+    evolution = raw.get("evolution")
+    written = {
+        key: list(evolution[key])
+        for key in ("mutable", "frozen")
+        if isinstance(evolution, dict) and isinstance(evolution.get(key), list)
+    }
+    blocks = [name for name in RETIRED_FIELDS if name in raw]
+    if not blocks and not any(is_retired_path(p) for paths in written.values() for p in paths):
+        return None
+    return RetiredFields(
+        enabled=tuple(
+            name
+            for name in blocks
+            if isinstance(raw[name], dict) and raw[name].get("enabled") is True
+        ),
+        evolution=written,
+    )
+
+
+def removed_fields(raw: dict[str, Any]) -> list[str]:
+    """The dotted places where ``raw`` still names a retired field."""
+    found = [name for name in RETIRED_FIELDS if name in raw]
+    evolution = raw.get("evolution")
+    for key in ("mutable", "frozen"):
+        paths = evolution.get(key) if isinstance(evolution, dict) else None
+        if isinstance(paths, list) and any(is_retired_path(path) for path in paths):
+            found.append(f"evolution.{key}")
+    return found
+
+
+def without_retired_fields(raw: dict[str, Any]) -> dict[str, Any]:
+    """``raw`` without the fields a release removed; the input is not modified."""
+    data = {key: value for key, value in raw.items() if key not in RETIRED_FIELDS}
+    evolution = data.get("evolution")
+    if isinstance(evolution, dict):
+        data["evolution"] = {
+            key: (
+                [path for path in value if not is_retired_path(path)]
+                if key in ("mutable", "frozen") and isinstance(value, list)
+                else value
+            )
+            for key, value in evolution.items()
+        }
+    return data
+
+
 class HarnessSpec(BaseModel):
     """A complete, validated harness specification."""
 
@@ -1902,6 +2038,16 @@ class HarnessSpec(BaseModel):
         ),
     )
     description: str = Field(description="One-line description of the task.")
+    input_schema: str | None = Field(
+        default=None,
+        description=(
+            "Relative path of a JSON Schema for what callers send, for example "
+            "./schemas/input.json. `run` and `serve` check a run's input "
+            "against it before any model call, and `openapi.json` publishes "
+            "it. The output side is the `output_schema` validator. Frozen "
+            "from evolution: it is the contract callers rely on."
+        ),
+    )
     extensions: list[str] = Field(
         default_factory=list,
         description=(
@@ -1946,7 +2092,7 @@ class HarnessSpec(BaseModel):
         default_factory=list,
         description=(
             "Lifecycle event handlers (code hooks or extension-registered "
-            "builtins). See hiveloom.events for events and mutation semantics."
+            "builtins). See hiveloom.runtime.events for events and mutation semantics."
         ),
     )
     context: ContextConfig = Field(
@@ -1977,16 +2123,33 @@ class HarnessSpec(BaseModel):
         default_factory=EgressConfig,
         description="What may leave in a model request (frozen from evolution).",
     )
-    delegation: DelegationConfig = Field(
-        default_factory=DelegationConfig,
-        description=(
-            "Whether and how this harness may hand a task to a peer harness "
-            "(disabled by default). Tunable by evolution; the model is not."
-        ),
-    )
     evolution: EvolutionConfig = Field(
         default_factory=EvolutionConfig, description="Evolution policy."
     )
+
+    # What a document written by an earlier release still said about fields that
+    # no longer exist. Never serialized: it exists for the behavior hash and
+    # for one warning (see ``spec.loader``).
+    _retired: RetiredFields | None = PrivateAttr(default=None)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _accept_retired_fields(
+        cls, value: Any, handler: ModelWrapValidatorHandler[HarnessSpec]
+    ) -> HarnessSpec:
+        """Load a document that still carries a field a release removed.
+
+        A harness folder outlives the runtime that wrote it, and until 1.4
+        every dumped spec spelled out a ``delegation`` block. Dropping it is
+        safe (it could only add capability); failing on it would break every
+        harness already on disk.
+        """
+        retired = _retired_fields(value)
+        if retired is None:
+            return handler(value)
+        spec = handler(without_retired_fields(value))
+        spec._retired = retired
+        return spec
 
     @model_validator(mode="before")
     @classmethod
@@ -2133,7 +2296,7 @@ class HarnessSpec(BaseModel):
 
     @model_validator(mode="after")
     def _check_grounded_reference_validators(self) -> HarnessSpec:
-        from hiveloom.json_path import parse_json_path
+        from hiveloom.spec.json_path import parse_json_path
 
         refs = [*self.verify.validators]
         for playbook in self.playbooks:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
 from hiveloom.errors import SpecError
 from hiveloom.spec.loader import (
@@ -16,7 +17,7 @@ from hiveloom.spec.loader import (
 )
 from hiveloom.spec.schema import HarnessSpec
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 
 
 def test_example_harness_validates():

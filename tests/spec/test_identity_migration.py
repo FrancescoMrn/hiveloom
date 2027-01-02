@@ -10,10 +10,10 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from hiveloom import construct
 from hiveloom import migrate_harness as public_migrate_harness
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode, SpecError
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.trace import TraceWriter, spec_version_hash
 from hiveloom.spec.loader import dump_spec, load_spec
@@ -186,6 +186,14 @@ def test_behavior_hash_matches_pre_rename_serialization(tmp_path: Path):
     harness = _legacy_harness(tmp_path)
     spec = load_spec(harness)
     legacy_dump = dump_spec(spec).replace("schema_version:", "version:", 1)
+    # The other thing 1.4 spelled out and this release no longer writes.
+    learned = "  - memory.entries\n"
+    legacy_dump = legacy_dump.replace(learned, learned + "  - delegation\n")
+    legacy_dump = legacy_dump.replace("\nevolution:\n", (
+        "\ndelegation:\n  enabled: false\n  directory: local\n  when:\n  - model_choice\n"
+        "  min_peer_success_rate: 0.0\n  min_peer_runs: 0\n  max_depth: 2\n"
+        "  budget_share: 0.5\n  exclude: []\nevolution:\n"
+    ))
     expected = hashlib.sha256(legacy_dump.encode("utf-8")).hexdigest()[:12]
 
     assert spec_version_hash(spec) == expected

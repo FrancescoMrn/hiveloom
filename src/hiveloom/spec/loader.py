@@ -21,13 +21,16 @@ from pydantic import ValidationError
 
 from hiveloom.errors import SpecError
 from hiveloom.spec.schema import (
+    AutopilotConfig,
     CodeGuardrailRef,
     CodeHookRef,
     CodeToolRef,
     CodeValidatorRef,
+    EvolutionConfig,
     HarnessSpec,
     MemoryConfig,
     TraceExcerptConfig,
+    is_retired_path,
 )
 
 HARNESS_FILENAME = "harness.yaml"
@@ -78,6 +81,9 @@ def spec_to_dict(spec: HarnessSpec) -> dict[str, Any]:
         data["evolution"].pop("trace_excerpts", None)
     if not data.get("evolution", {}).get("objectives"):
         data["evolution"].pop("objectives", None)
+    autopilot = data.get("evolution", {}).get("autopilot")
+    if autopilot == AutopilotConfig().model_dump(mode="json", exclude_none=True):
+        data["evolution"].pop("autopilot", None)
     # A harness that has learned nothing keeps the exact YAML — and therefore
     # the exact version hash and fitness bucket — it had before memory existed.
     # The section reappears the moment anything in it is not the default.
@@ -100,7 +106,46 @@ def dump_spec_for_behavior_hash(spec: HarnessSpec) -> str:
     """
     data = spec_to_dict(spec)
     schema_version = data.pop("schema_version")
-    return _dump_mapping({"version": schema_version, **data})
+    return _dump_mapping({"version": schema_version, **_with_retired_fields(spec, data)})
+
+
+# What every spec dumped before `delegation` was removed carried by default.
+_RETIRED_DELEGATION_DEFAULT: dict[str, Any] = {
+    "enabled": False,
+    "directory": "local",
+    "when": ["model_choice"],
+    "min_peer_success_rate": 0.0,
+    "min_peer_runs": 0,
+    "max_depth": 2,
+    "budget_share": 0.5,
+    "exclude": [],
+}
+
+
+def _with_retired_fields(spec: HarnessSpec, data: dict[str, Any]) -> dict[str, Any]:
+    """Put the removed ``delegation`` defaults back, for the hash input only.
+
+    They were part of the hash of every harness, so leaving them out would give
+    each one a new version for no change in behavior and orphan its run
+    history. The mutable list ended in ``delegation`` by default; a document
+    that spelled its own list out is hashed with the list it wrote.
+    """
+    written = spec._retired.evolution if spec._retired is not None else {}
+    evolution = dict(data["evolution"])
+    for key in ("mutable", "frozen"):
+        current = evolution.get(key)
+        original = written.get(key)
+        if original is not None and [p for p in original if not is_retired_path(p)] == current:
+            evolution[key] = original
+        elif key == "mutable" and current == EvolutionConfig().mutable:
+            evolution[key] = [*current, "delegation"]
+    restored: dict[str, Any] = {}
+    for key, value in data.items():
+        if key == "evolution":
+            restored["delegation"] = dict(_RETIRED_DELEGATION_DEFAULT)
+            value = evolution
+        restored[key] = value
+    return restored
 
 
 def _dump_mapping(data: dict[str, Any]) -> str:
@@ -265,13 +310,29 @@ def resolve_hooks(spec: HarnessSpec, base_dir: str | Path) -> None:
     if base.is_file():
         base = base.parent
 
+    if spec.input_schema:
+        from hiveloom.spec.io_contract import input_schema
+
+        input_schema(spec, base)  # raises SpecError on a missing/invalid schema
+
     for tool in spec.tools:
         if isinstance(tool, CodeToolRef):
-            func = import_hook(tool.code, base)
-            if not _accepts_n_params(func, 1):
-                raise SpecError(
-                    f"tool hook {tool.code} must accept at least one parameter"
+            if tool.confined:
+                from hiveloom.runtime.safety.private import runtime_private_paths
+                from hiveloom.tools.registry import describe_confined_tool
+
+                describe_confined_tool(
+                    tool.code,
+                    base,
+                    confinement=spec.confinement,
+                    private_paths=runtime_private_paths(base, spec),
                 )
+            else:
+                func = import_hook(tool.code, base)
+                if not _accepts_n_params(func, 1):
+                    raise SpecError(
+                        f"tool hook {tool.code} must accept at least one parameter"
+                    )
 
     for validator in spec.verify.validators:
         if isinstance(validator, CodeValidatorRef):
@@ -299,7 +360,7 @@ def resolve_hooks(spec: HarnessSpec, base_dir: str | Path) -> None:
                 )
 
     if spec.skills:
-        from hiveloom.skills import load_skills
+        from hiveloom.runtime.skills import load_skills
 
         load_skills(spec, base)  # raises SpecError on missing/invalid skills
 
@@ -334,5 +395,10 @@ def spec_warnings(spec: HarnessSpec) -> list[str]:
             f"model '{spec.model.id}' reasons before answering and model.max_tokens is only "
             f"{spec.model.max_tokens}: it can spend the whole budget thinking and return "
             "nothing. Raise model.max_tokens or set model.reasoning."
+        )
+    for name in spec._retired.enabled if spec._retired is not None else ():
+        warnings.append(
+            f"this harness enables '{name}', which hiveloom no longer supports: the block "
+            "is ignored. Run 'hiveloom migrate' to remove it."
         )
     return warnings

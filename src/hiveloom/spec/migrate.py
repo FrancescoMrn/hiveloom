@@ -7,9 +7,9 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from hiveloom import trust
 from hiveloom.errors import HiveloomError
 from hiveloom.logging.trace import spec_version_hash
+from hiveloom.runtime.safety import trust
 from hiveloom.spec.loader import (
     atomic_write_text,
     dump_spec,
@@ -17,6 +17,7 @@ from hiveloom.spec.loader import (
     load_raw,
     validate_harness,
 )
+from hiveloom.spec.schema import removed_fields
 
 
 class HarnessMigrationResult(BaseModel):
@@ -29,6 +30,15 @@ class HarnessMigrationResult(BaseModel):
     schema_version: str
     behavior_hash_before: str
     behavior_hash_after: str
+    #: Fields of an earlier release that the rewrite dropped.
+    removed_fields: list[str] = []
+
+
+def _leading_comments(text: str) -> str:
+    """The comment lines above the document; ``# evolved: N`` lives there."""
+    lines = text.splitlines(keepends=True)
+    end = next((i for i, line in enumerate(lines) if not line.startswith("#")), len(lines))
+    return "".join(lines[:end])
 
 
 def migrate_harness(
@@ -36,7 +46,13 @@ def migrate_harness(
     *,
     approve_trust: Callable[[str], bool] | None = None,
 ) -> HarnessMigrationResult:
-    """Rewrite legacy ``version`` to ``schema_version`` transactionally.
+    """Rewrite a legacy document in the current format transactionally.
+
+    That renames ``version`` to ``schema_version`` and drops the fields a
+    release removed (:data:`hiveloom.spec.schema.RETIRED_FIELDS`), from the
+    top level and from ``evolution.mutable``/``evolution.frozen``. The behavior
+    hash survives that unless one of those lists was customised and named a
+    removed field, which only the old document can tell.
 
     Full hook validation runs before and after the atomic replacement. If the
     post-write validation fails, the original bytes are restored before the
@@ -50,8 +66,8 @@ def migrate_harness(
     spec = validate_harness(yaml_path)
     before_hash = spec_version_hash(spec, base)
     from_field = "version" if "version" in raw else "schema_version"
-
-    if "version" not in raw:
+    removed = removed_fields(raw)
+    if "version" not in raw and not removed:
         return HarnessMigrationResult(
             changed=False,
             path=str(yaml_path.resolve()),
@@ -62,7 +78,7 @@ def migrate_harness(
         )
 
     try:
-        atomic_write_text(yaml_path, dump_spec(spec))
+        atomic_write_text(yaml_path, _leading_comments(original) + dump_spec(spec))
         migrated = validate_harness(yaml_path)
     except Exception as exc:  # noqa: BLE001 - rollback must cover every validator failure
         try:
@@ -86,4 +102,5 @@ def migrate_harness(
         schema_version=migrated.schema_version,
         behavior_hash_before=before_hash,
         behavior_hash_after=after_hash,
+        removed_fields=removed,
     )
