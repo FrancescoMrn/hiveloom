@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.4.0"
+__version__ = "2.0.0"
 
 from hiveloom import _compat
 from hiveloom.spec.schema import HarnessSpec

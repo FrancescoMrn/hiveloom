@@ -33,8 +33,7 @@ and rules moved into code no longer cost tokens. On short, easy documents the
 model was right without help, so there the gain was only cost:
 [what we measured](#measured-performance).
 
-> **Release candidate:** `2.0.0` (package publication pending; `1.4.0` is the
-> latest on PyPI). The spec, CLI, Python SDK, runtime, run journal and Hive
+> **Status:** `2.0.0`. The spec, CLI, Python SDK, runtime, run journal and Hive
 > memory, gated evolution, research programs, packaging, MCP tools, and HTTP
 > serving are implemented. The backend API, projects and self-improving mode
 > (`bootstrap` and autopilot) are new in this version.
