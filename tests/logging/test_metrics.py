@@ -14,8 +14,8 @@ from typer.testing import CliRunner
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode
 from hiveloom.logging.hive import Hive
+from hiveloom.logging.metrics import RunMetric, record_run_metrics
 from hiveloom.logging.trace import TraceWriter
-from hiveloom.metrics import RunMetric, record_run_metrics
 
 cli = CliRunner()
 HARNESS_KEY = "hl-metrics-fixture"

@@ -10,11 +10,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from typer.testing import CliRunner
 
-from hiveloom import construct, runner
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode, SpecError
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.retention import (
     TRACE_ROOT_MARKER,
@@ -25,10 +26,11 @@ from hiveloom.logging.retention import (
 )
 from hiveloom.logging.trace import TraceWriter
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import dump_spec, load_spec
 from hiveloom.spec.schema import LoggingConfig, RetentionConfig
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 _VALID = json.dumps({"title": "T", "summary": "short.", "key_points": ["a"]})
 cli = CliRunner()
 

@@ -19,9 +19,12 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from hiveloom.spec.io_contract import filled_task
 
 # Validator feedback is written for the executor model to read, so it embeds the
 # offending value: the title that was wrong, the headings that were fabricated,
@@ -81,7 +84,8 @@ CREATE TABLE IF NOT EXISTS runs (
     model_path TEXT,
     off_spec_swap INTEGER,
     task TEXT,
-    output TEXT
+    output TEXT,
+    held_out TEXT
 );
 CREATE TABLE IF NOT EXISTS verifications (
     run_id TEXT,
@@ -258,6 +262,13 @@ _ON_SPEC_SQL = (
     "({t}model_path IS NULL OR {t}model_path NOT LIKE '%>%')))"
 )
 
+#: A run that says how well the harness does its job. Three kinds do not: a
+#: ``plain_reply`` (words, which no check judged), a ``handed_back`` task (it
+#: was another harness's) and one with ``missing_input`` (the request did not say
+#: enough to start). All are in the Hive and in no rate, count of failures or
+#: worked example.
+_COUNTED_SQL = "{t}held_out IS NULL"
+
 
 def _friction_row(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
@@ -334,11 +345,10 @@ def derive_features(
 
     Each feature names something the harness did or met on the way — a tool
     it called or that errored, a step it violated, a playbook it entered, a
-    memory entry it was shown, a peer it delegated to, the executor it ran on,
-    how long its task was — never the outcome itself (see
-    :data:`OUTCOME_DEFINING_FRICTION`). The names are namespaced
-    ``family:detail`` so the signal locator can map each one to the part of the
-    spec that could change it. Built from the already-redacted journal and the
+    memory entry it was shown, the executor it ran on, how long its task was —
+    never the outcome itself (see :data:`OUTCOME_DEFINING_FRICTION`). The names
+    are namespaced ``family:detail`` so the signal locator can map each one to
+    the part of the spec that could change it. Built from the already-redacted journal and the
     friction rows, and holding names only: no tool input, output or model text.
     """
     features: set[str] = {FEATURES_INDEXED}
@@ -383,14 +393,6 @@ def derive_features(
                     features.add(f"step_violation:{step_id}")
                 if step.get("status") in ("failed", "pending"):
                     features.add(f"step:{step_id}:{_feature_token(step.get('status'))}")
-            for record in payload.get("delegations") or []:
-                if isinstance(record, dict):
-                    features.add(
-                        f"delegation:{_feature_token(record.get('harness'))}:"
-                        f"{_feature_token(record.get('status'))}"
-                    )
-            if payload.get("referrals"):
-                features.add("delegation:referral")
     for row in friction:
         category, component = row[2], row[5]
         if category in OUTCOME_DEFINING_FRICTION:
@@ -450,8 +452,8 @@ class Hive:
         for column, decl in (
             ("parent_run_id", "TEXT"),
             # What kind of child this run is: "fork" (re-entered a parent's
-            # journal) or "delegation" (a peer harness ran it). Both hang off
-            # parent_run_id, and telling them apart is the whole point.
+            # journal), or "delegation" on a run a 1.2 to 1.4 harness handed to
+            # another one. Both hang off parent_run_id, so rows must say which.
             ("lineage_kind", "TEXT"),
             ("forked_at_seq", "INTEGER"),
             ("model_path", "TEXT"),
@@ -469,6 +471,7 @@ class Hive:
             ("execution_fingerprint", "TEXT"),
             ("trace_pruned_at", "TEXT"),
             ("output", "TEXT"),
+            ("held_out", "TEXT"),
         ):
             if column not in existing:
                 self._alter_runs(
@@ -730,11 +733,13 @@ class Hive:
             "effective_model": "",
             "execution_fingerprint": "",
             "output": None,
+            "held_out": None,
         }
         verifications: list[tuple] = []
         triggers: list[tuple] = []
         visits: list[tuple] = []
         steps: list[tuple] = []
+        words = ""
 
         for event in events:
             etype = event.get("type")
@@ -746,15 +751,19 @@ class Hive:
                     # Capped: a label and a search target, not a second copy of
                     # the journal, which already holds the full input.
                     row["task"] = task[:_TASK_CHARS]
+                    words = task
                 lineage = payload.get("lineage")
                 if isinstance(lineage, dict):
                     row["parent_run_id"] = lineage.get("parent_run_id") or None
                     row["forked_at_seq"] = lineage.get("forked_at_seq")
                     kind = lineage.get("kind")
                     if not kind and row["parent_run_id"]:
-                        # Pre-delegation journals only ever recorded forks.
+                        # Journals older than `kind` only ever recorded forks.
                         kind = "fork"
                     row["lineage_kind"] = kind or None
+            elif etype == "input_filled":
+                # What the run worked on, so that a replay starts from it too.
+                row["task"] = filled_task(words, payload.get("input"))[:_TASK_CHARS]
             elif etype == "run_finished":
                 row["status"] = payload.get("status", "incomplete")
                 row["turns"] = payload.get("turns", 0)
@@ -762,6 +771,12 @@ class Hive:
                 row["duration_seconds"] = payload.get("duration_seconds", 0.0)
                 row["reason"] = payload.get("reason", "")
                 row["finished_at"] = event.get("timestamp")
+                if row["status"] == "handed_back":
+                    row["held_out"] = "handed_back"
+                elif payload.get("kind") == "reply":
+                    row["held_out"] = "plain_reply"
+                elif payload.get("missing"):
+                    row["held_out"] = "missing_input"
                 row["model_path"] = payload.get("model_path", "") or ""
                 execution = payload.get("execution")
                 if isinstance(execution, dict):
@@ -842,14 +857,14 @@ class Hive:
             "parent_run_id, lineage_kind, forked_at_seq, model_path, off_spec_swap, task, "
             "requested_provider, "
             "requested_model, effective_provider, effective_model, execution_fingerprint, "
-            "trace_pruned_at, output) "
+            "trace_pruned_at, output, held_out) "
             "VALUES (:run_id, :harness_name, :harness_id, :harness_key, "
             ":harness_version_hash, :status, :turns, "
             ":cost_usd, :duration_seconds, :started_at, :finished_at, :reason, :trace_path, "
             ":parent_run_id, :lineage_kind, :forked_at_seq, :model_path, :off_spec_swap, :task, "
             ":requested_provider, "
             ":requested_model, :effective_provider, :effective_model, "
-            ":execution_fingerprint, :trace_pruned_at, :output)",
+            ":execution_fingerprint, :trace_pruned_at, :output, :held_out)",
             row,
         )
         cur.executemany(
@@ -1124,7 +1139,9 @@ class Hive:
         (``source: playbook``) leaves the run in its bucket. Only a swap from
         outside the spec (an operator, a control request) holds a run out.
         """
-        clause = "" if include_swapped else f" AND {_ON_SPEC_SQL.format(t='')}"
+        clause = f" AND {_COUNTED_SQL.format(t='')}"
+        if not include_swapped:
+            clause += f" AND {_ON_SPEC_SQL.format(t='')}"
         rows = self._conn.execute(
             "SELECT harness_version_hash AS version, "
             "COUNT(*) AS runs, "
@@ -1139,7 +1156,8 @@ class Hive:
             row["version"]: row["n"]
             for row in self._conn.execute(
                 "SELECT harness_version_hash AS version, COUNT(*) AS n FROM runs "
-                f"WHERE harness_key=? AND NOT {_ON_SPEC_SQL.format(t='')} "
+                f"WHERE harness_key=? AND {_COUNTED_SQL.format(t='')} "
+                f"AND NOT {_ON_SPEC_SQL.format(t='')} "
                 "GROUP BY harness_version_hash",
                 (harness_key,),
             )
@@ -1190,7 +1208,8 @@ class Hive:
             "COUNT(*) AS runs, "
             "SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS successes, "
             "AVG(cost_usd) AS avg_cost_usd "
-            "FROM runs WHERE harness_key=? GROUP BY version, model_path "
+            f"FROM runs WHERE harness_key=? AND {_COUNTED_SQL.format(t='')} "
+            "GROUP BY version, model_path "
             "ORDER BY runs DESC",
             (harness_key,),
         ).fetchall()
@@ -1226,7 +1245,9 @@ class Hive:
         """
         # All three queries below share this clause; scoping only some of them
         # reported another version's failures.
-        scope = "r.harness_key=?" + (" AND r.harness_version_hash=?" if version else "")
+        scope = f"{_COUNTED_SQL.format(t='r.')} AND r.harness_key=?" + (
+            " AND r.harness_version_hash=?" if version else ""
+        )
         args: tuple[Any, ...] = (harness_key, version) if version else (harness_key,)
         rows = self._conn.execute(
             "SELECT v.feedback AS feedback, r.run_id AS run_id "
@@ -1276,7 +1297,9 @@ class Hive:
         ``version`` scopes them, so examples cannot come from a version a
         caller's aggregate counts excluded.
         """
-        scope = "harness_key=?" + (" AND harness_version_hash=?" if version else "")
+        scope = f"{_COUNTED_SQL.format(t='')} AND harness_key=?" + (
+            " AND harness_version_hash=?" if version else ""
+        )
         args: tuple[Any, ...] = (harness_key, version, n) if version else (harness_key, n)
         runs = self._conn.execute(
             f"SELECT * FROM runs WHERE {scope} AND status != 'success' "  # noqa: S608
@@ -1324,9 +1347,9 @@ class Hive:
         where = ["harness_key=?", "finished_at IS NOT NULL"]
         params: list[Any] = [harness_key]
         if status == "success":
-            where.append("status='success'")
+            where += ["status='success'", _COUNTED_SQL.format(t="")]
         elif status == "failed":
-            where.append("status != 'success'")
+            where += ["status != 'success'", _COUNTED_SQL.format(t="")]
         elif status != "any":
             raise ValueError(f"unknown status filter '{status}' (success, failed, any)")
         if version:
@@ -1579,15 +1602,14 @@ class Hive:
         return {
             "run": run,
             "ancestors": ancestors,
-            # Historically forks only; a delegated child hangs off the same
-            # parent link, so it belongs in the same tree. `lineage_kind` on
-            # each row says which kind it is.
+            # Rows from 1.2 to 1.4 may include a run handed to another
+            # harness; `lineage_kind` on each row says which kind it is.
             "forks": children,
             "children": children,
         }
 
     def children(self, run_id: str, *, kind: str | None = None) -> list[dict[str, Any]]:
-        """Runs started from this one: forks, delegated peer runs, or both.
+        """Runs started from this one, optionally of one ``lineage_kind``.
 
         One indexed lookup on ``parent_run_id`` — cheap enough for a trace
         summary to ask on every display.
@@ -1657,7 +1679,8 @@ class Hive:
             "SELECT r.run_id, r.status, r.cost_usd, r.turns, r.harness_version_hash, "
             "r.finished_at, o.outcome FROM runs r "
             "LEFT JOIN run_outcomes o ON o.run_id = r.run_id "
-            "WHERE r.harness_key=? AND r.status != 'incomplete' AND r.finished_at IS NOT NULL"
+            "WHERE r.harness_key=? AND r.status != 'incomplete' AND r.finished_at IS NOT NULL "
+            f"AND {_COUNTED_SQL.format(t='r.')}"
         )
         params: list[Any] = [harness_key]
         if version is not None:
@@ -1718,7 +1741,7 @@ class Hive:
             "SUM(CASE WHEN f.recovered THEN 1 ELSE 0 END) AS recovered "
             "FROM friction_events f JOIN runs r ON r.run_id = f.run_id "
             "LEFT JOIN run_outcomes o ON o.run_id = f.run_id "
-            "WHERE r.harness_key=?"
+            f"WHERE r.harness_key=? AND {_COUNTED_SQL.format(t='r.')}"
         )
         params: list[Any] = [harness_key]
         if version is not None:
@@ -1742,7 +1765,7 @@ class Hive:
         query = (
             "SELECT r.run_id, r.task, r.output, r.turns, r.cost_usd FROM runs r "
             "LEFT JOIN run_outcomes o ON o.run_id = r.run_id "
-            "WHERE r.harness_key=? AND r.status='success' "
+            f"WHERE r.harness_key=? AND r.status='success' AND {_COUNTED_SQL.format(t='r.')} "
             "AND (o.outcome IS NULL OR o.outcome != 'failure')"
         )
         params: list[Any] = [harness_key]
@@ -1831,34 +1854,31 @@ class Hive:
                 (cutoff,),
             )
         ]
-        if not run_ids:
+        return self.delete_runs(run_ids)
+
+    def delete_runs(self, run_ids: Sequence[str]) -> int:
+        """Delete these runs and every detail indexed for them, known or not.
+
+        The journals stay where they are: this removes what the Hive holds.
+        """
+        ids = list(run_ids)
+        if not ids:
             return 0
-        placeholders = ", ".join("?" for _ in run_ids)
-        self._conn.execute(f"DELETE FROM verifications WHERE run_id IN ({placeholders})", run_ids)
-        self._conn.execute(
-            f"DELETE FROM guardrail_triggers WHERE run_id IN ({placeholders})", run_ids
-        )
-        self._conn.execute(
-            f"DELETE FROM playbook_visits WHERE run_id IN ({placeholders})", run_ids
-        )
-        self._conn.execute(
-            f"DELETE FROM run_outcomes WHERE run_id IN ({placeholders})", run_ids
-        )
-        self._conn.execute(
-            f"DELETE FROM friction_events WHERE run_id IN ({placeholders})", run_ids
-        )
-        self._conn.execute(
-            f"DELETE FROM run_metrics WHERE run_id IN ({placeholders})", run_ids
-        )
-        self._conn.execute(
-            f"DELETE FROM run_steps WHERE run_id IN ({placeholders})", run_ids
-        )
-        self._conn.execute(
-            f"DELETE FROM run_features WHERE run_id IN ({placeholders})", run_ids
-        )
-        self._conn.execute(f"DELETE FROM runs WHERE run_id IN ({placeholders})", run_ids)
+        placeholders = ", ".join("?" for _ in ids)
+        for table in (
+            "verifications",
+            "guardrail_triggers",
+            "playbook_visits",
+            "run_outcomes",
+            "friction_events",
+            "run_metrics",
+            "run_steps",
+            "run_features",
+            "runs",
+        ):
+            self._conn.execute(f"DELETE FROM {table} WHERE run_id IN ({placeholders})", ids)
         self._conn.commit()
-        return len(run_ids)
+        return len(ids)
 
     def record_evolution(
         self,
@@ -2024,7 +2044,10 @@ class Hive:
         Gate on this and then analyse? Pass the same ``version`` to both, or the
         gate opens on evidence the analysis will not see.
         """
-        query = "SELECT COUNT(*) AS n FROM runs WHERE harness_key=? AND status != 'success'"
+        query = (
+            "SELECT COUNT(*) AS n FROM runs WHERE harness_key=? AND status != 'success' "
+            f"AND {_COUNTED_SQL.format(t='')}"
+        )
         params: list[Any] = [harness_key]
         if version is not None:
             query += " AND harness_version_hash=?"
@@ -2603,7 +2626,7 @@ class Hive:
             "SUM(CASE WHEN v.ok=0 THEN 1 ELSE 0 END) AS refusals, "
             "AVG(r.cost_usd) AS avg_cost_usd, AVG(r.turns) AS avg_turns "
             "FROM playbook_visits v JOIN runs r ON r.run_id = v.run_id "
-            "WHERE r.harness_key=?"
+            f"WHERE r.harness_key=? AND {_COUNTED_SQL.format(t='r.')}"
         )
         params: list[Any] = [harness_key]
         if version is not None:
@@ -2636,9 +2659,17 @@ class Hive:
             "SELECT COUNT(*) AS runs, "
             "SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS successes, "
             "AVG(cost_usd) AS avg_cost_usd, AVG(turns) AS avg_turns "
-            "FROM runs WHERE harness_key=?",
+            f"FROM runs WHERE harness_key=? AND {_COUNTED_SQL.format(t='')}",
             (harness_key,),
         ).fetchone()
+        held_out = {
+            row["held_out"]: row["n"]
+            for row in self._conn.execute(
+                "SELECT held_out, COUNT(*) AS n FROM runs "
+                "WHERE harness_key=? AND held_out IS NOT NULL GROUP BY held_out",
+                (harness_key,),
+            )
+        }
         runs = totals["runs"] or 0
         successes = totals["successes"] or 0
         # The key is an opaque id for a post-1.0 harness; resolve the display
@@ -2656,6 +2687,11 @@ class Hive:
             "success_rate": (successes / runs) if runs else 0.0,
             "avg_cost_usd": totals["avg_cost_usd"] or 0.0,
             "avg_turns": totals["avg_turns"] or 0.0,
+            # In the Hive and in none of the numbers here: they do not say how
+            # well the harness does its job.
+            "plain_replies": held_out.get("plain_reply", 0),
+            "handed_back": held_out.get("handed_back", 0),
+            "missing_input": held_out.get("missing_input", 0),
             "versions": self.version_stats(harness_key),
             "failure_signatures": self.failure_signatures(harness_key),
             "playbooks": self.playbook_stats(harness_key),

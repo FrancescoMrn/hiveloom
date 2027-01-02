@@ -158,6 +158,9 @@ def _versioned_files(spec: HarnessSpec, base: Path) -> list[Path]:
         if isinstance(schema_file, str):
             add_file(schema_file)
 
+    if spec.input_schema:
+        add_file(spec.input_schema)
+
     for refs in (spec.tools, spec.guardrails, spec.verify.validators, spec.hooks):
         for ref in refs:
             add_ref(ref)
@@ -366,10 +369,6 @@ class TraceWriter:
                 "tool_retry",
                 "tool_result",
                 "tool_spilled",
-                # A hand-off to another harness is spend and provenance, not
-                # detail: a summary journal that hid it would under-report both.
-                "delegation_started",
-                "delegation_finished",
                 "guardrail_triggered",
                 "verification_result",
             }:

@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import runner
 from hiveloom.evolve.analyzer import analyze
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import load_spec
 
 

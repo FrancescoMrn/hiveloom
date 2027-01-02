@@ -8,60 +8,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from trace_files import write_trace
 
 from hiveloom.logging.hive import Hive, default_db_path
-
-
-def _write_trace(
-    path: Path,
-    run_id: str,
-    *,
-    name: str = "h",
-    harness_id: str = "",
-    version: str = "v1",
-    status: str = "success",
-    verifications: list[tuple[bool, str]] | None = None,
-    guardrails: list[tuple[str, str, str]] | None = None,
-) -> Path:
-    """Write a minimal but well-formed run trace JSONL file."""
-    seq = 0
-
-    def env(etype: str, payload: dict, ts: str) -> str:
-        nonlocal seq
-        event = {
-            "run_id": run_id,
-            "harness_name": name,
-            "harness_id": harness_id,
-            "harness_version_hash": version,
-            "seq": seq,
-            "timestamp": ts,
-            "type": etype,
-            "payload": payload,
-        }
-        seq += 1
-        return json.dumps(event)
-
-    lines = [env("run_started", {"input": "x"}, "2026-01-01T00:00:00+00:00")]
-    for passed, feedback in verifications or []:
-        lines.append(
-            env("verification_result", {"verifier": "v", "passed": passed, "feedback": feedback},
-                "2026-01-01T00:00:01+00:00")
-        )
-    for guardrail, kind, reason in guardrails or []:
-        lines.append(
-            env("guardrail_triggered", {"guardrail": guardrail, "kind": kind, "reason": reason},
-                "2026-01-01T00:00:01+00:00")
-        )
-    lines.append(
-        env(
-            "run_finished",
-            {"status": status, "turns": 3, "cost_usd": 0.02, "duration_seconds": 1.5, "reason": ""},
-            "2026-01-01T00:00:02+00:00",
-        )
-    )
-    file_path = path / f"{run_id}.jsonl"
-    file_path.write_text("\n".join(lines) + "\n")
-    return file_path
 
 
 def test_default_db_path_uses_env(monkeypatch, tmp_path):
@@ -80,7 +29,7 @@ def test_migration_tolerates_a_concurrent_connection_winning_the_alter(tmp_path)
 
 
 def test_ingest_and_get_run(tmp_path: Path):
-    trace = _write_trace(tmp_path, "run_a", verifications=[(True, "")])
+    trace = write_trace(tmp_path, "run_a", verifications=[(True, "")])
     with Hive(tmp_path / "hive.db") as hive:
         ingested = hive.ingest_trace_file(trace)
         assert ingested == ["run_a"]
@@ -91,7 +40,7 @@ def test_ingest_and_get_run(tmp_path: Path):
 
 
 def test_ingestion_is_idempotent(tmp_path: Path):
-    trace = _write_trace(tmp_path, "run_a")
+    trace = write_trace(tmp_path, "run_a")
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_trace_file(trace)
         hive.ingest_trace_file(trace)  # second time must not duplicate
@@ -101,9 +50,9 @@ def test_ingestion_is_idempotent(tmp_path: Path):
 
 
 def test_version_stats_buckets_by_hash(tmp_path: Path):
-    _write_trace(tmp_path, "run_a", version="v1", status="success")
-    _write_trace(tmp_path, "run_b", version="v1", status="verify_failed")
-    _write_trace(tmp_path, "run_c", version="v2", status="success")
+    write_trace(tmp_path, "run_a", version="v1", status="success")
+    write_trace(tmp_path, "run_b", version="v1", status="verify_failed")
+    write_trace(tmp_path, "run_c", version="v2", status="success")
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
         by_version = {s["version"]: s for s in hive.version_stats("h")}
@@ -114,9 +63,9 @@ def test_version_stats_buckets_by_hash(tmp_path: Path):
 
 def test_failure_signatures(tmp_path: Path):
     vf = [(False, "not valid JSON")]
-    _write_trace(tmp_path, "run_a", status="verify_failed", verifications=vf)
-    _write_trace(tmp_path, "run_b", status="verify_failed", verifications=vf)
-    _write_trace(
+    write_trace(tmp_path, "run_a", status="verify_failed", verifications=vf)
+    write_trace(tmp_path, "run_b", status="verify_failed", verifications=vf)
+    write_trace(
         tmp_path, "run_c", status="guardrail_halt", guardrails=[("max_cost_usd", "halt", "over")]
     )
     with Hive(tmp_path / "hive.db") as hive:
@@ -136,7 +85,7 @@ def test_failure_signatures_group_one_behaviour_across_different_inputs(tmp_path
     worth acting on into one group per input.
     """
     for i, title in enumerate(["Foo - Ars Technica", "Bar \\ Anthropic", "Baz | Blog"]):
-        _write_trace(
+        write_trace(
             tmp_path,
             f"run_{i}",
             status="verify_failed",
@@ -155,7 +104,7 @@ def test_failure_signatures_group_one_behaviour_across_different_inputs(tmp_path
 
 def test_failure_signatures_count_runs_not_verification_rows(tmp_path: Path):
     """One run failing two validators is one failing run, not two."""
-    _write_trace(
+    write_trace(
         tmp_path,
         "run_multi",
         status="verify_failed",
@@ -174,9 +123,9 @@ def test_failure_signatures_count_runs_not_verification_rows(tmp_path: Path):
 def test_failure_signatures_can_scope_to_one_version(tmp_path: Path):
     """Failures an earlier evolution already repaired must not keep driving the
     next proposal."""
-    _write_trace(tmp_path, "old", version="v1", status="verify_failed",
+    write_trace(tmp_path, "old", version="v1", status="verify_failed",
                  verifications=[(False, "Title 'X' does not appear.")])
-    _write_trace(tmp_path, "new", version="v2", status="verify_failed",
+    write_trace(tmp_path, "new", version="v2", status="verify_failed",
                  verifications=[(False, "headings are wrong")])
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
@@ -189,10 +138,10 @@ def test_failure_signatures_can_scope_to_one_version(tmp_path: Path):
 def test_failure_signatures_scopes_every_cluster_kind_not_just_verdicts(tmp_path: Path):
     """The version filter covers verdicts, guardrails and statuses together —
     scoping only some of them reports another version's failures as current."""
-    _write_trace(tmp_path, "old", version="v1", status="guardrail_stopped",
+    write_trace(tmp_path, "old", version="v1", status="guardrail_stopped",
                  verifications=[(False, "old failure")],
                  guardrails=[("max_turns", "limit", "exhausted")])
-    _write_trace(tmp_path, "new", version="v2", status="verify_failed",
+    write_trace(tmp_path, "new", version="v2", status="verify_failed",
                  verifications=[(False, "new failure")])
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
@@ -204,9 +153,9 @@ def test_failure_signatures_scopes_every_cluster_kind_not_just_verdicts(tmp_path
 
 
 def test_recent_failures_can_scope_to_one_version(tmp_path: Path):
-    _write_trace(tmp_path, "old", version="v1", status="verify_failed",
+    write_trace(tmp_path, "old", version="v1", status="verify_failed",
                  verifications=[(False, "old failure")])
-    _write_trace(tmp_path, "new", version="v2", status="verify_failed",
+    write_trace(tmp_path, "new", version="v2", status="verify_failed",
                  verifications=[(False, "new failure")])
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
@@ -226,8 +175,8 @@ def test_normalize_feedback_is_generic_not_validator_specific():
 
 
 def test_recent_failures_with_feedback(tmp_path: Path):
-    _write_trace(tmp_path, "run_ok", status="success")
-    _write_trace(
+    write_trace(tmp_path, "run_ok", status="success")
+    write_trace(
         tmp_path, "run_bad", status="verify_failed", verifications=[(False, "fix the totals")]
     )
     with Hive(tmp_path / "hive.db") as hive:
@@ -253,10 +202,10 @@ def test_ingest_skips_non_run_events(tmp_path: Path):
 
 
 def test_failure_count_with_and_without_since(tmp_path: Path):
-    _write_trace(tmp_path, "run_old", status="verify_failed")
-    recent = _write_trace(tmp_path, "run_recent", status="verify_failed")
+    write_trace(tmp_path, "run_old", status="verify_failed")
+    recent = write_trace(tmp_path, "run_recent", status="verify_failed")
     recent.write_text(recent.read_text().replace("2026-01-01", "2026-01-31"))
-    _write_trace(tmp_path, "run_ok", status="success")
+    write_trace(tmp_path, "run_ok", status="success")
 
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_dir(tmp_path)
@@ -370,8 +319,8 @@ def test_last_auto_proposal_at_filters_and_limits_in_sql(tmp_path: Path):
 
 
 def test_hive_uses_wal_and_can_prune_completed_runs(tmp_path: Path):
-    old = _write_trace(tmp_path, "run_old")
-    recent = _write_trace(tmp_path, "run_recent")
+    old = write_trace(tmp_path, "run_old")
+    recent = write_trace(tmp_path, "run_recent")
     # The helper uses a fixed timestamp; update the recent trace for this case.
     recent.write_text(recent.read_text().replace("2026-01-01", "2026-01-31"))
 
@@ -394,8 +343,8 @@ def test_same_named_harnesses_with_different_ids_never_share_evidence(tmp_path: 
     (the envelope's `harness_id`), so a second harness that merely shares the
     display name can neither inflate nor poison the first one's stats,
     failure signatures, or recent failures."""
-    a = _write_trace(tmp_path, "run_a", name="triage", harness_id="hl-aaa", status="success")
-    b = _write_trace(tmp_path, "run_b", name="triage", harness_id="hl-bbb",
+    a = write_trace(tmp_path, "run_a", name="triage", harness_id="hl-aaa", status="success")
+    b = write_trace(tmp_path, "run_b", name="triage", harness_id="hl-bbb",
                      status="verify_failed", verifications=[(False, "bad JSON")])
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_trace_file(a)
@@ -415,7 +364,7 @@ def test_pre_identity_traces_stay_keyed_by_name(tmp_path: Path):
     """A trace with no `harness_id` (recorded before 1.0, or by a spec that
     never adopted an id) keeps the old name keying, so existing histories
     neither vanish nor migrate silently."""
-    legacy = _write_trace(tmp_path, "run_l", name="triage", status="success")
+    legacy = write_trace(tmp_path, "run_l", name="triage", status="success")
     with Hive(tmp_path / "hive.db") as hive:
         hive.ingest_trace_file(legacy)
         assert hive.summary("triage")["total_runs"] == 1

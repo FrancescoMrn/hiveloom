@@ -6,8 +6,8 @@ import json
 import shutil
 from pathlib import Path
 
-from hiveloom import runner
-from hiveloom.context.manager import ContextManager
+from fixture_paths import HARNESSES
+
 from hiveloom.logging.journal import (
     fold_events,
     read_events,
@@ -17,9 +17,11 @@ from hiveloom.logging.journal import (
 )
 from hiveloom.logging.trace import TraceWriter, payload_hash
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.context.manager import ContextManager
 from hiveloom.spec.schema import HarnessSpec
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 
 _VALID_SUMMARY = json.dumps(
     {"title": "Fox", "summary": "A fox jumps a dog.", "key_points": ["fox", "dog"]}
@@ -456,7 +458,7 @@ def test_a_rewrite_with_identical_content_is_marked_unchanged(tmp_path: Path):
 
 def test_the_file_artifact_reaches_the_run_result(tmp_path: Path):
     """The caller reads artifacts off the run, not out of the model's prose."""
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     directory = tmp_path / "writer"
     construct.init_harness(directory, name="writer", task="Write a file.")
