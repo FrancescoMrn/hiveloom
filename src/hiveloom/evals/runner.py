@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from hiveloom import ext, runner
+from hiveloom import ext
 from hiveloom.evals import (
     EvalCase,
     EvalIdentity,
@@ -26,21 +26,22 @@ from hiveloom.evals import (
     resolve_eval_spec,
     run_scorers,
 )
-from hiveloom.execution import (
-    ModelCallIdentity,
-    RunExecutionEnvelope,
-    VerificationSummary,
-)
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.journal import read_events
 from hiveloom.logging.trace import TraceRedactor, spec_version_hash
-from hiveloom.loop.agent_loop import RunResult
 from hiveloom.models.capabilities import (
     ModelProbeResult,
     probe_model,
     require_compatible_probe,
 )
 from hiveloom.paths import hiveloom_home
+from hiveloom.runtime import runner
+from hiveloom.runtime.execution import (
+    ModelCallIdentity,
+    RunExecutionEnvelope,
+    VerificationSummary,
+)
+from hiveloom.runtime.loop.agent_loop import RunResult
 from hiveloom.spec.loader import atomic_write_text, load_spec
 from hiveloom.spec.schema import ModelConfig
 from hiveloom.verify.base import VerdictResult

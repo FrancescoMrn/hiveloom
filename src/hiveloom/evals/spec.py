@@ -11,12 +11,14 @@ from typing import Any, Literal, Protocol
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from hiveloom import catalog, ext, trust
+from hiveloom import ext
 from hiveloom.errors import SpecError
 from hiveloom.ext import BuildContext
+from hiveloom.harness import catalog
 from hiveloom.logging.hive import Hive
-from hiveloom.loop.agent_loop import RunResult
-from hiveloom.metrics import RunMetric, record_run_metrics
+from hiveloom.logging.metrics import RunMetric, record_run_metrics
+from hiveloom.runtime.loop.agent_loop import RunResult
+from hiveloom.runtime.safety import trust
 from hiveloom.spec.loader import load_spec
 
 EVAL_SCHEMA_VERSION = 1

@@ -15,22 +15,24 @@ import typer
 import yaml
 from typer.testing import CliRunner
 
-from hiveloom import cli as cli_module
-from hiveloom import construct, eval_runner, ext
+from hiveloom import ext
 from hiveloom.cli import app
-from hiveloom.eval_runner import (
+from hiveloom.cli import evals as cli_module
+from hiveloom.evals import EvalCase, EvalSpec, ScorerOutput
+from hiveloom.evals import runner as eval_runner
+from hiveloom.evals.runner import (
     load_eval_manifest,
     manifest_path,
     resume_eval,
     run_eval,
 )
-from hiveloom.evals import EvalCase, EvalSpec, ScorerOutput
-from hiveloom.execution import ModelCallIdentity, RunExecutionEnvelope
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
+from hiveloom.logging.metrics import RunMetric
 from hiveloom.logging.trace import TraceWriter
-from hiveloom.loop.agent_loop import RunResult
-from hiveloom.metrics import RunMetric
 from hiveloom.models.capabilities import IdentityEvidence, ModelProbeResult
+from hiveloom.runtime.execution import ModelCallIdentity, RunExecutionEnvelope
+from hiveloom.runtime.loop.agent_loop import RunResult
 from hiveloom.spec.loader import load_spec
 
 cli = CliRunner()
@@ -537,7 +539,6 @@ def test_resume_preserves_the_returned_result_without_reexecuting(
             result.trace_path = ""
         result.artifacts.append({"kind": "workspace", "data": "/durable/workspace.tar"})
         result.runtime_config = {"requested": {"model": "synthetic-model"}}
-        result.referrals = [{"name": "synthetic-peer"}]
         returned.append(result.model_dump(mode="json"))
         return result
 
@@ -730,7 +731,7 @@ def test_run_eval_rejects_invalid_scheduling_limits(
 
 def test_a_run_can_be_restricted_to_some_cases(tmp_path: Path):
     """A working split and a held-out split of one eval keep one identity."""
-    from hiveloom.eval_runner import case_key_for
+    from hiveloom.evals.runner import case_key_for
 
     eval_file, probe = _fixture(tmp_path, case_count=4)
     subset = run_eval(
@@ -770,7 +771,7 @@ def test_a_whole_eval_manifest_stays_readable_by_older_releases(tmp_path: Path):
     """Releases before subset runs forbid unknown manifest fields: omit case_ids when unused."""
     import json
 
-    from hiveloom.eval_runner import manifest_path
+    from hiveloom.evals.runner import manifest_path
 
     eval_file, probe = _fixture(tmp_path, case_count=2)
     whole = run_eval(eval_file, execute_cell=_completed_result, model_probe=probe)
@@ -971,20 +972,20 @@ def _leave_through(monkeypatch, exits: list[int]) -> None:
         exits.append(code)
         raise typer.Exit(code)
 
-    monkeypatch.setattr("hiveloom.cli.os._exit", _exit)
+    monkeypatch.setattr("hiveloom.cli.evals.os._exit", _exit)
 
 
 def test_eval_run_reports_how_to_resume_and_leaves_with_130(monkeypatch, tmp_path: Path):
     eval_file, probe = _fixture(tmp_path, case_count=1)
     exits: list[int] = []
     _leave_through(monkeypatch, exits)
-    monkeypatch.setattr("hiveloom.eval_runner._probe_for_eval", lambda *_args: probe)
+    monkeypatch.setattr("hiveloom.evals.runner._probe_for_eval", lambda *_args: probe)
 
     def interrupted(*_args, **_kwargs):
         raise KeyboardInterrupt
 
     # The manifest exists by the time the batch is interrupted.
-    monkeypatch.setattr("hiveloom.eval_runner._run_pending", interrupted)
+    monkeypatch.setattr("hiveloom.evals.runner._run_pending", interrupted)
 
     result = cli.invoke(app, ["eval", "run", str(eval_file), "--approve", "--json"])
 
@@ -1005,7 +1006,7 @@ def test_an_interrupt_before_the_eval_exists_has_nothing_to_resume(monkeypatch, 
     def interrupted(*_args, **_kwargs):
         raise KeyboardInterrupt  # the probe, the trust prompt: before any manifest
 
-    monkeypatch.setattr("hiveloom.eval_runner.run_eval", interrupted)
+    monkeypatch.setattr("hiveloom.evals.runner.run_eval", interrupted)
 
     result = cli.invoke(app, ["eval", "run", str(eval_file), "--approve", "--json"])
 
@@ -1027,7 +1028,7 @@ def test_a_termination_signal_stops_eval_resume_like_ctrl_c(monkeypatch, tmp_pat
         time.sleep(1)
         raise AssertionError("SIGTERM was not turned into an interrupt")
 
-    monkeypatch.setattr("hiveloom.eval_runner.resume_eval", killed)
+    monkeypatch.setattr("hiveloom.evals.runner.resume_eval", killed)
     before = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
 
     result = cli.invoke(app, ["eval", "resume", finished.eval_run_id, "--approve"])
@@ -1053,7 +1054,7 @@ def test_a_second_signal_leaves_at_once_without_waiting_for_the_record(monkeypat
             )
             raise typer.Exit(code)
 
-    monkeypatch.setattr("hiveloom.cli.os._exit", _exit)
+    monkeypatch.setattr("hiveloom.cli.evals.os._exit", _exit)
 
     with pytest.raises(typer.Exit):
         with cli_module._stop_on_signal("eval_0123456789abcdef", True):
@@ -1102,7 +1103,7 @@ def test_an_abort_at_the_trust_prompt_leaves_with_130_and_nothing_to_resume(
     # prompt ends the way click ends it on Ctrl-C: with click's Abort, not a
     # KeyboardInterrupt.
     monkeypatch.setattr(
-        "hiveloom.trust.ensure_trusted",
+        "hiveloom.runtime.safety.trust.ensure_trusted",
         lambda base, approve, *_args, **_kwargs: approve(str(base)) if approve else None,
     )
 
@@ -1240,7 +1241,7 @@ def test_apply_result_never_keeps_an_earlier_attempts_call_models():
 
 def test_apply_result_without_an_envelope_does_not_keep_an_earlier_model():
     """A stale effective_model would hide a modelless cell from the report."""
-    from hiveloom.eval_reports import _cell_identities
+    from hiveloom.evals.reports import _cell_identities
 
     cell = eval_runner.EvalCell(
         cell_id="c", case_key="k", case_digest="d", repetition=0,

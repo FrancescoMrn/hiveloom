@@ -9,7 +9,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from hiveloom import catalog, construct, ext
+from hiveloom import ext
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode, SpecError
 from hiveloom.evals import (
@@ -23,10 +23,11 @@ from hiveloom.evals import (
     load_eval_spec,
     run_scorers,
 )
+from hiveloom.harness import catalog, construct
 from hiveloom.logging.hive import Hive
+from hiveloom.logging.metrics import RunMetric
 from hiveloom.logging.trace import TraceWriter
-from hiveloom.loop.agent_loop import RunResult
-from hiveloom.metrics import RunMetric
+from hiveloom.runtime.loop.agent_loop import RunResult
 
 cli = CliRunner()
 HARNESS_KEY = "hl-eval-fixture"

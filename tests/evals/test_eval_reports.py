@@ -9,17 +9,18 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from hiveloom import catalog, construct, ext
+from hiveloom import ext
 from hiveloom.cli import app
-from hiveloom.eval_reports import build_eval_report, compare_evals, render_report_markdown
-from hiveloom.eval_runner import load_eval_manifest, manifest_path, run_eval
 from hiveloom.evals import EvalCase, EvalSpec, ScorerOutput
-from hiveloom.execution import RunExecutionEnvelope, VerificationSummary
+from hiveloom.evals.reports import build_eval_report, compare_evals, render_report_markdown
+from hiveloom.evals.runner import load_eval_manifest, manifest_path, run_eval
+from hiveloom.harness import catalog, construct
 from hiveloom.logging.hive import Hive
+from hiveloom.logging.metrics import RunMetric
 from hiveloom.logging.trace import TraceWriter
-from hiveloom.loop.agent_loop import RunResult
-from hiveloom.metrics import RunMetric
 from hiveloom.models.capabilities import IdentityEvidence, ModelProbeResult
+from hiveloom.runtime.execution import RunExecutionEnvelope, VerificationSummary
+from hiveloom.runtime.loop.agent_loop import RunResult
 from hiveloom.spec.loader import load_spec
 
 cli = CliRunner()
