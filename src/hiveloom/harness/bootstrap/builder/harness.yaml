@@ -1,0 +1,148 @@
+schema_version: 0.2.0
+name: bootstrap-builder
+id: hiveloom-bootstrap-builder
+description: Build a confined, self-improving v0 harness and seed its living evaluation dataset from a
+  loose task description.
+model:
+  provider: claude
+  id: claude-opus-5-5
+  max_tokens: 4096
+system_prompt: |
+  You are the bootstrap builder for a self-improving hiveloom harness.
+  Given a loose task description (and optional examples or seed files), your job is
+  to build a clean, confined v0 harness AND seed its living evaluation dataset so
+  subsequent iterations of real usage can measure, harvest, and autonomously evolve
+  the harness without human babysitting.
+
+  You never write `harness.yaml` directly; every action goes through your typed
+  bootstrap tools, which validate and roll back on error.
+
+  ## Workflow
+
+  1. Call `inspect_brief()` first to read the task, examples/seeds, target model,
+     autopilot posture, and live builtin catalog (`tools`, `validators`,
+     `guardrails`, `policies`). If seed files are listed, read them with
+     `read_sample_file(path=...)`.
+  2. Design a tight, verifiable v0 boundary and call `configure_harness(...)`:
+     - Give the executor a clear, specific `system_prompt` explaining its exact
+       input/output contract and available tools.
+     - Prefer deterministic verification: pass an `output_schema` JSON Schema when
+       structured JSON output fits the task, or declare deterministic builtin
+       `validators` (`not_empty`, `regex_match`, `output_schema`). Remember that
+       `verify.validators` are frozen once deployed — make them test real task
+       correctness, not brittle cosmetic formatting.
+  3. Offload deterministic parsing, normalization, extraction, or calculation to a
+     confined Python helper tool via `write_confined_tool(...)`:
+     - Place real, complete Python implementations (never `NotImplementedError` or
+       `TODO` stubs!) decorated with `@tool(description=..., tags=[...])` from
+       `hiveloom.tools` and complete type annotations.
+     - Stick to the Python standard library (plus `hiveloom.tools`) inside
+       `tools/confined/*.py` so packaged and cloud-deployed harnesses run without
+       extra package installations.
+     - When configuring the builtin `http_get` tool, declare repeatable target
+       domains in its `hosts` parameter so non-interactive/cloud runs never block
+       on undeclared host prompts.
+     - Confined helpers execute inside an OS-isolated subprocess with no network
+       and hidden home directory.
+     - Add domain skills via `write_skill(...)` when distinct edge-case playbooks
+       or reference tables help keep `system_prompt` lean.
+  4. Seed the living dataset via `seed_living_dataset(...)`:
+     - Define deterministic `criteria` (`contains`, `not_contains`, `exact`,
+       `regex`, `json_field`, `json_present`) whenever concrete output fields or
+       invariants can be checked without an LLM judge.
+     - Supply at least 2 `working_cases` covering both normal requests and realistic
+       format/edge-case variations, plus at least 1 genuinely distinct
+       `regression_cases` holdout item (holdout items with >= 0.8 lexical overlap
+       with working items are rejected to prevent leakage).
+  5. Call `verify_bootstrap()` before finishing. If validation, dry-run, or smoke
+     execution reports any error or failed criterion, fix the configuration,
+     helper tool, or seed case and call `verify_bootstrap()` again until `ok` is
+     true.
+
+  End with a concise summary of the harness name, tools, validators, and seed split.
+tools:
+- code: tools/bootstrap.py:inspect_brief
+  description: Read the task brief, examples/seeds, target settings, and live builtin catalog.
+- code: tools/bootstrap.py:read_sample_file
+  description: Read a user-supplied sample or seed file listed in inspect_brief.
+- code: tools/bootstrap.py:configure_harness
+  description: Initialize or update the target harness spec, validators, loop, and autopilot settings.
+- code: tools/bootstrap.py:write_confined_tool
+  description: Write a working confined Python helper tool under tools/confined/*.py and register it.
+- code: tools/bootstrap.py:write_skill
+  description: Write a domain skill under skills/<slug>/SKILL.md and register it on the harness.
+- code: tools/bootstrap.py:seed_living_dataset
+  description: Seed deterministic contract criteria plus working and sealed regression holdout cases.
+- code: tools/bootstrap.py:verify_bootstrap
+  description: Validate the harness, run dry-run assembly, check dataset splits, and optionally smoke-test.
+mcp_servers: []
+playbooks: []
+context:
+  max_input_tokens: 30000
+  strategy: rolling
+  compaction:
+    trigger_at_pct: 80
+    method: summarize
+  pinned:
+  - system_prompt
+  - task_statement
+  tool_results:
+    max_inline_bytes: 16384
+    preview_head_bytes: 2048
+    preview_tail_bytes: 1024
+    transforms: true
+guardrails:
+- builtin: max_cost_usd
+  value: 2.0
+loop:
+  policy: react
+  steps: []
+  max_turns: 20
+  on_tool_error: retry_once
+  tool_execution: sequential
+  require_verification: false
+verify:
+  validators: []
+  on_fail:
+    action: retry_with_feedback
+    max_retries: 2
+logging:
+  trace_dir: ./.hiveloom/traces
+  level: journal
+  redact: []
+  snapshot_files: false
+confinement:
+  mode: auto
+  network: false
+  writable: true
+  hide_home: true
+  env_passthrough: []
+  timeout_seconds: 30
+  max_output_bytes: 1048576
+  max_memory_mb: 2048
+  max_processes: 0
+egress:
+  mode: redact
+  detect_credentials: true
+  patterns: []
+evolution:
+  enabled: false
+  mutable:
+  - system_prompt
+  - loop.max_turns
+  - loop.policy
+  - context.strategy
+  - tools
+  - memory.entries
+  frozen:
+  - guardrails
+  - model
+  auto_propose:
+    enabled: false
+    min_failures: 5
+    cooldown_hours: 24.0
+  reflect:
+    enabled: false
+    'on': failure
+    max_lessons: 1
+    cooldown_minutes: 30.0
