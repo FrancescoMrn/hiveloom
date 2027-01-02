@@ -1,11 +1,11 @@
 # The link/sync protocol
 
-`hiveloom cloud link` pairs a local harness directory with a server, and
+`hiveloom cloud link` pairs a local harness directory (or a
+[project](#projects-optional-additive-extension) of several) with a server, and
 `hiveloom cloud sync` (or `--sync` on `hiveloom run`) keeps the two sides
-converged. The protocol was built for hiveloom-cloud, but nothing in the
-client is specific to it: **any server implementing the three endpoints
-below can be linked.** This document is the contract a third-party server
-must satisfy.
+converged. hiveloom needs no server and names none by default: **any server with
+`status`, `pull` and `traces` can be linked.** This page is the contract for whoever writes such a server. To use one, see
+[Deploying a harness](deploying.md).
 
 Current protocol version: **1**.
 
@@ -33,9 +33,8 @@ Current protocol version: **1**.
 }
 ```
 
-The token is opaque to the client — the `hl_link_` prefix is a
-hiveloom-cloud convention, not a requirement. It is sent verbatim on every
-request as `Authorization: Bearer <token>`.
+The token is opaque to the client: the `hl_link_` prefix is only an example. It is
+sent verbatim on every request as `Authorization: Bearer <token>`.
 
 ## Endpoints
 
@@ -94,6 +93,87 @@ The client re-uploads all trace files on every push, so ingestion **must be
 idempotent by `run_id`**. Respond with JSON; `run_count` (the number of
 runs now known server-side, optional) is echoed back to the user. The
 client skips the request entirely when there are no trace files.
+
+### `POST /api/link/outcomes` (optional additive extension)
+
+When local `hiveloom outcome` labels exist for any pushed `run_id`, `push` and
+`sync` also POST those labels so remote `autopilot` datasets learn from local
+human feedback:
+
+```json
+{
+  "outcomes": [
+    {
+      "run_id": "run_a",
+      "outcome": "failure",
+      "source": "cli",
+      "detail": "wrong VAT total",
+      "recorded_at": "2026-12-15T10:00:00+00:00"
+    }
+  ]
+}
+```
+
+Ingestion must be idempotent by `run_id`. A minimal Protocol `1` server that
+does not implement outcomes may respond `404` or `405`; the client treats that
+as unsupported without failing `push` or `sync`.
+
+### `POST /api/link/deploy` (optional additive extension)
+
+Used by `hiveloom cloud deploy` (authenticated with the link token of the harness
+or the token of `hiveloom cloud login`) to publish a
+locally constructed or bootstrapped harness zip and its optional scrubbed
+autopilot seed dataset (`contract`, `working`, `regression`):
+
+```json
+{
+  "name": "invoice-normalizer",
+  "slug": "invoice-normalizer",
+  "version_hash": "bbb2222",
+  "archive_base64": "<base64 zip from package_harness>",
+  "dataset": {
+    "contract": {"criteria": []},
+    "working": [],
+    "regression": []
+  }
+}
+```
+
+The server responds with JSON containing `slug`, `version_hash`, and an
+optional `link_token`. The client also repeats an optional `url`, `app_url` and
+`machine_state` in its result. When `link_token` is returned, the client writes
+`.hiveloom/cloud.json` automatically, so `hiveloom cloud sync` works immediately.
+
+## Projects (optional additive extension)
+
+`hiveloom cloud link --project`, `push`, `pull` and `sync` on a
+[project](http-api.md#projects-and-slugs) use these endpoints. They are
+authenticated with the account token of `hiveloom cloud login`, and a server
+that only implements the single-harness endpoints simply answers `404`.
+
+| Endpoint | Answer |
+|---|---|
+| `GET /api/link/projects` | `{protocol, projects: [{ref, slug, name, url}]}` |
+| `GET /api/link/projects/{ref}` | `{protocol, ref, slug, name, url, description, harnesses: [{slug, name, version_hash, evolved}]}`; `version_hash` is null for a harness with nothing deployed. `description` is [what the project is for](http-api.md#what-the-project-is-for); a server that does not use it leaves it out |
+| `PATCH /api/link/projects/{ref}` | request `{description}`. Sent by `cloud push` when `project.yaml` has a `description`, the server named one, and they differ |
+| `GET /api/link/projects/{ref}/harnesses/{slug}/pull` | the zip, as `/api/link/pull` |
+| `POST /api/link/projects/{ref}/harnesses/{slug}/deploy` | as `/api/link/deploy`, plus `base_version_hash` and `force` in the request |
+| `POST /api/link/projects/{ref}/harnesses/{slug}/traces` | as `/api/link/traces` |
+| `POST /api/link/projects/{ref}/harnesses/{slug}/outcomes` | as `/api/link/outcomes` |
+
+- `{ref}` is `prj_` followed by lowercase letters and digits. `{slug}` is the
+  harness's folder name.
+- **Deploy conflicts.** `base_version_hash` is the version the client last
+  synced (null when unknown). When the active version is neither that one nor
+  the one being pushed, the server answers `409` with
+  `{"code": "version_conflict", "version_hash": "<active>"}` unless `force` is
+  true.
+- **Pull conflicts** are the client's job. It records the digest of each file at
+  the last sync in `<project>/.hiveloom/cloud.json` and replaces a harness only
+  while its files still match; otherwise it reports the conflict and exits `4`.
+  A file only the previous version had is removed.
+- The client sends its token only to the origin the user logged in to (or named
+  with `--url`), never to one that only `project.yaml` names.
 
 ## Versioning rules
 
