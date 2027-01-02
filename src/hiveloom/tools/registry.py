@@ -13,21 +13,25 @@ for harnesses with many tools.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import re
+import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, get_type_hints
 
 from pydantic import BaseModel, Field, create_model, field_validator
 
-from hiveloom.errors import HiveloomError
+from hiveloom.errors import HiveloomError, SpecError
+from hiveloom.harness.package import resolve_trace_dir, trace_dir_relative_to
 from hiveloom.models.provider import ToolCall
-from hiveloom.package import resolve_trace_dir, trace_dir_relative_to
-from hiveloom.private import RunBoundary, runtime_private_paths
+from hiveloom.runtime.safety import confine
+from hiveloom.runtime.safety.private import RunBoundary, runtime_private_paths
 from hiveloom.spec.loader import import_hook
-from hiveloom.spec.schema import BuiltinToolRef, CodeToolRef, HarnessSpec
+from hiveloom.spec.schema import BuiltinToolRef, CodeToolRef, ConfinementConfig, HarnessSpec
 
 
 class ToolError(HiveloomError):
@@ -59,7 +63,7 @@ MAX_HANDLE_ARG_BYTES = 4 * 1024 * 1024
 
 #: The shape of a spill handle, duplicated here rather than imported: the
 #: spill module imports this one, so the dependency may only run one way.
-#: :data:`hiveloom.context.spill.HANDLE_RE` is the same pattern.
+#: :data:`hiveloom.runtime.context.spill.HANDLE_RE` is the same pattern.
 _HANDLE_ARG_RE = re.compile(r"tr_[0-9a-f]{16}")
 
 
@@ -183,6 +187,236 @@ class FunctionTool(Tool):
         if isinstance(result, ToolResult):
             return result
         return result if isinstance(result, str) else str(result)
+
+
+_CONFINED_WORKER_SCRIPT = Path(__file__).with_name("confined_worker.py")
+_CONFINED_DESCRIBE_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_PUBLIC_RUN_CONTEXT_KEYS = (
+    "input",
+    "harness_dir",
+    "workdir",
+    "run_id",
+    "harness_id",
+    "harness_name",
+    "harness_version_hash",
+)
+
+
+def _python_runtime_roots() -> list[Path]:
+    """Read-only Python interpreter and hiveloom package roots needed inside hide_home."""
+    roots = {
+        Path(sys.executable).resolve().parent.parent,
+        Path(sys.base_prefix).resolve(),
+        Path(sys.prefix).resolve(),
+        Path(__file__).resolve().parents[2],
+    }
+    return sorted(p for p in roots if p.exists())
+
+
+def _python_runtime_links() -> list[Path]:
+    """Symlinks crossed on the way to the interpreter, exposed as links only.
+
+    The roots above are resolved, but exec follows ``sys.executable`` through
+    every link on its path (a venv's ``bin/python``, uv's ``cpython-3.13-…``
+    minor-version link) and a hidden home would otherwise block that hop.
+    """
+    links: list[Path] = []
+    for executable in (sys.executable, getattr(sys, "_base_executable", None)):
+        for hop in confine.symlink_hops(executable) if executable else ():
+            if hop not in links:
+                links.append(hop)
+    return links
+
+
+def _confined_tool_config(
+    confinement: ConfinementConfig | None, *, writable: bool
+) -> ConfinementConfig:
+    base = confinement or ConfinementConfig()
+    # Confined helper tools never receive network access, and describe probes
+    # never receive filesystem write access.
+    return base.model_copy(
+        update={
+            "network": False,
+            "writable": bool(base.writable and writable),
+        }
+    )
+
+
+def _parse_worker_frame(stdout: str, stderr: str, *, label: str) -> dict[str, Any]:
+    from hiveloom.tools.confined_worker import FRAME_PREFIX
+
+    marker = FRAME_PREFIX.strip()
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(marker):
+            raw = stripped[len(marker) :]
+            return json.loads(raw)
+    detail = (stderr.strip() or stdout.strip())[-400:]
+    raise SpecError(f"confined tool '{label}' emitted no valid response frame ({detail})")
+
+
+def describe_confined_tool(
+    code_ref: str,
+    base_dir: Path,
+    *,
+    confinement: ConfinementConfig | None = None,
+    private_paths: Sequence[str | Path] = (),
+) -> dict[str, Any]:
+    """Validate and inspect a confined code tool inside a confined subprocess."""
+    from hiveloom.tools.builtin import safe_path
+
+    rel_path, func_name = code_ref.rsplit(":", 1)
+    try:
+        file_path = safe_path(base_dir, rel_path)
+    except ToolError as exc:
+        raise SpecError(f"confined tool path '{rel_path}' is invalid: {exc}") from exc
+    if not file_path.exists():
+        raise SpecError(f"code hook file not found: {rel_path} (resolved: {file_path})")
+
+    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    cache_key = (str(file_path), digest, func_name)
+    cfg = _confined_tool_config(confinement, writable=False)
+    # Honor `confinement.mode == "require"` even when cached.
+    gap = confine.unavailable_reason(cfg)
+    if gap is not None:
+        raise confine.ConfinementUnavailable(gap)
+    cached = _CONFINED_DESCRIBE_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    mask = list(private_paths) or [base_dir / ".hiveloom", base_dir / ".env"]
+    res = confine.run_confined(
+        [
+            sys.executable,
+            str(_CONFINED_WORKER_SCRIPT),
+            "--mode",
+            "describe",
+            "--base",
+            str(base_dir.resolve()),
+            "--ref",
+            code_ref,
+        ],
+        cwd=base_dir,
+        config=cfg,
+        mask=mask,
+        ro_allow=_python_runtime_roots(),
+        ro_links=_python_runtime_links(),
+    )
+    if res.timed_out:
+        raise SpecError(f"confined tool '{code_ref}' timed out during validation")
+    frame = _parse_worker_frame(res.stdout, res.stderr, label=code_ref)
+    if not frame.get("ok"):
+        raise SpecError(frame.get("message") or f"error validating confined tool {code_ref}")
+    _CONFINED_DESCRIBE_CACHE[cache_key] = dict(frame)
+    return frame
+
+
+def _sanitize_run_context(raw: dict[str, Any]) -> dict[str, Any]:
+    """Keep only JSON-safe, non-secret run_context fields for a confined subprocess."""
+    out: dict[str, Any] = {}
+    for key in _PUBLIC_RUN_CONTEXT_KEYS:
+        if key in raw:
+            val = raw[key]
+            out[key] = str(val) if isinstance(val, Path) else val
+    caller_ctx = raw.get("context")
+    if isinstance(caller_ctx, dict):
+        safe_ctx: dict[str, Any] = {}
+        for k, v in caller_ctx.items():
+            try:
+                json.dumps(v)
+                safe_ctx[str(k)] = v
+            except TypeError:
+                continue
+        out["context"] = safe_ctx
+    return out
+
+
+class ConfinedFunctionTool(Tool):
+    """Executes a ``CodeToolRef(confined=True)`` tool in an OS-confined subprocess."""
+
+    def __init__(
+        self,
+        *,
+        code_ref: str,
+        base_dir: Path,
+        description_override: str,
+        confinement: ConfinementConfig | None = None,
+        private_paths: Sequence[str | Path] = (),
+        workdir: Path | None = None,
+    ) -> None:
+        meta = describe_confined_tool(
+            code_ref,
+            base_dir,
+            confinement=confinement,
+            private_paths=private_paths,
+        )
+        self._code_ref = code_ref
+        self._base_dir = base_dir.resolve()
+        self._workdir = (workdir or base_dir).resolve()
+        self._config = _confined_tool_config(confinement, writable=True)
+        self._mask = list(private_paths) or [
+            self._base_dir / ".hiveloom",
+            self._base_dir / ".env",
+        ]
+        self.name = str(meta["name"])
+        self.description = description_override or str(meta.get("description", ""))
+        self.tags = list(meta.get("tags", []))
+        self.guidelines = str(meta.get("guidelines", ""))
+        self.input_schema = dict(meta["input_schema"])
+        self.wants_run_context = bool(meta.get("wants_run_context", False))
+        self.handle_params = tuple(meta.get("handle_params", ()))
+
+    def run(self, **kwargs: Any) -> str | ToolResult:
+        call_kwargs = dict(kwargs)
+        if self.wants_run_context and RUN_CONTEXT_PARAM in call_kwargs:
+            raw_ctx = call_kwargs[RUN_CONTEXT_PARAM]
+            call_kwargs[RUN_CONTEXT_PARAM] = (
+                _sanitize_run_context(raw_ctx) if isinstance(raw_ctx, dict) else {}
+            )
+        payload = json.dumps({"kwargs": call_kwargs}, ensure_ascii=False).encode("utf-8")
+        ro_roots = list(_python_runtime_roots())
+        if self._workdir != self._base_dir and self._base_dir not in ro_roots:
+            ro_roots.append(self._base_dir)
+        res = confine.run_confined(
+            [
+                sys.executable,
+                str(_CONFINED_WORKER_SCRIPT),
+                "--mode",
+                "execute",
+                "--base",
+                str(self._base_dir),
+                "--ref",
+                self._code_ref,
+            ],
+            cwd=self._workdir,
+            config=self._config,
+            mask=self._mask,
+            ro_allow=ro_roots,
+            ro_links=_python_runtime_links(),
+            stdin_data=payload,
+        )
+        if res.timed_out:
+            raise ToolError(
+                f"confined tool '{self.name}' timed out after {self._config.timeout_seconds}s"
+            )
+        try:
+            frame = _parse_worker_frame(res.stdout, res.stderr, label=self._code_ref)
+        except SpecError as exc:
+            raise ToolError(
+                f"confined tool '{self.name}' crashed (exit {res.returncode}): {exc}"
+            ) from exc
+
+        if not frame.get("ok"):
+            kind = frame.get("kind")
+            msg = str(frame.get("message") or "confined tool failed")
+            if kind == "tool_error":
+                raise ToolError(msg, retryable=bool(frame.get("retryable", False)))
+            exc_type = frame.get("exc_type") or "RuntimeError"
+            raise RuntimeError(f"{exc_type}: {msg}")
+
+        if frame.get("kind") == "tool_result":
+            return ToolResult.model_validate(frame["payload"])
+        return str(frame.get("payload", ""))
 
 
 def schema_from_function(func) -> dict[str, Any]:
@@ -535,8 +769,8 @@ def build_registry(
         base = base.parent
     # So file_read/file_write can refuse the configured trace directory too,
     # not just the .hiveloom/.env* coverage they get regardless — the same
-    # protection the HTTP control plane's input_file and the evolver's
-    # code-change containment get when they have a spec loaded.
+    # protection the evolver's code-change containment gets when it has a
+    # spec loaded.
     trace_dir = (
         run_boundary.trace_dir_relative
         if run_boundary is not None
@@ -556,6 +790,7 @@ def build_registry(
         else runtime_private_paths(base, spec)
     )
 
+    tool_workdir = run_boundary.effective_workdir if run_boundary is not None else base
     registry = ToolRegistry()
     has_deferred = False
     for tool_ref in spec.tools:
@@ -564,7 +799,7 @@ def build_registry(
         if isinstance(tool_ref, BuiltinToolRef):
             tool = builtin.make_builtin_tool(
                 tool_ref,
-                base,
+                tool_workdir,
                 trace_dir=trace_dir,
                 skills=spec.skills,
                 confinement=spec.confinement,
@@ -574,18 +809,31 @@ def build_registry(
             )
             registry.register(tool, active=active)
         elif isinstance(tool_ref, CodeToolRef):
-            func = import_hook(tool_ref.code, base)
-            meta = getattr(func, "__hiveloom_tool__", {})
-            registry.register(
-                FunctionTool(
-                    func,
-                    name=func.__name__,
-                    description=tool_ref.description or meta.get("description", ""),
-                    tags=list(meta.get("tags", [])),
-                    guidelines=meta.get("guidelines", ""),
-                ),
-                active=active,
-            )
+            if tool_ref.confined:
+                registry.register(
+                    ConfinedFunctionTool(
+                        code_ref=tool_ref.code,
+                        base_dir=base,
+                        description_override=tool_ref.description,
+                        confinement=spec.confinement,
+                        private_paths=private_paths,
+                        workdir=tool_workdir,
+                    ),
+                    active=active,
+                )
+            else:
+                func = import_hook(tool_ref.code, base)
+                meta = getattr(func, "__hiveloom_tool__", {})
+                registry.register(
+                    FunctionTool(
+                        func,
+                        name=func.__name__,
+                        description=tool_ref.description or meta.get("description", ""),
+                        tags=list(meta.get("tags", [])),
+                        guidelines=meta.get("guidelines", ""),
+                    ),
+                    active=active,
+                )
 
     if spec.mcp_servers:
         from hiveloom.tools.mcp import McpBridge, connect_mcp_server  # local import to avoid cycles
@@ -596,9 +844,7 @@ def build_registry(
             for server_ref in spec.mcp_servers:
                 active = not server_ref.deferred
                 has_deferred = has_deferred or not active
-                # `spec.identity` is the Hive key: a peer hiveloom MCP server
-                # uses it to link the delegated run and to refuse a cycle.
-                for adapter in connect_mcp_server(server_ref, base, bridge, spec.identity):
+                for adapter in connect_mcp_server(server_ref, base, bridge):
                     registry.register(adapter, active=active)
         except Exception:
             # A later server failing to connect must not leak an earlier
@@ -614,7 +860,7 @@ def build_registry(
         # search_tools nor be findable by it. The agent loop binds them to the
         # run's store and activates them on the first spill — a harness that
         # never spills never pays for them in its tool payload.
-        from hiveloom.context.spill import spill_tools  # local import to avoid cycles
+        from hiveloom.runtime.context.spill import spill_tools  # local import to avoid cycles
 
         for tool in spill_tools(transforms=spec.context.tool_results.transforms):
             registry.register(tool, active=False)
@@ -627,7 +873,7 @@ def build_registry(
         # With relevance selection a run sees only part of the store; this is
         # the read-only way back to the rest. Runtime machinery like the spill
         # readers, so it is registered here rather than declared in `tools`.
-        from hiveloom.context.memory_select import SearchMemoryTool  # avoid cycles
+        from hiveloom.runtime.context.memory_select import SearchMemoryTool  # avoid cycles
 
         registry.register(SearchMemoryTool(memory))
     return registry

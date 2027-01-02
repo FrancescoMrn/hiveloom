@@ -1,7 +1,7 @@
 """Tests for MCP server consumption (WS2a): bridge, adapter, and registry wiring.
 
 The schema's discriminator/uniqueness/frozen-path tests live in
-tests/test_schema.py and tests/test_evolve.py, alongside their sibling tests
+tests/spec/test_schema.py and tests/evolve/test_evolve.py, alongside their sibling tests
 for the other ref types.
 """
 
@@ -19,11 +19,14 @@ import anyio
 import mcp
 import mcp.types as mcp_types
 import pytest
+from fixture_paths import FIXTURES
 
-from hiveloom import construct, runner, trust
 from hiveloom.errors import McpError, SpecError
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.models.provider import ToolCall
+from hiveloom.runtime import runner
+from hiveloom.runtime.safety import trust
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import McpHttpServerRef, McpStdioServerRef
 from hiveloom.tools.mcp import (
@@ -39,7 +42,7 @@ from hiveloom.tools.mcp import (
 )
 from hiveloom.tools.registry import ToolError, ToolRegistry, ToolResult, build_registry
 
-FIXTURE = str(Path(__file__).parent / "fixtures" / "mcp_echo_server.py")
+FIXTURE = str(FIXTURES / "mcp_echo_server.py")
 
 
 def _stdio_ref(**overrides) -> McpStdioServerRef:
@@ -309,12 +312,11 @@ def test_resolve_env_merges_literal_and_host_secrets(monkeypatch):
 
 
 def test_resolve_env_forwards_hiveloom_locations_but_no_credentials(monkeypatch):
-    """A child `hiveloom mcp serve` must write to the SAME Hive and trust store.
+    """A server built on hiveloom must use the SAME Hive and trust store.
 
-    The SDK spawns a stdio child with only HOME/LOGNAME/PATH/SHELL/TERM/USER,
-    so without this the peer harness records its runs in a different database
-    and the delegated run vanishes from the parent's history. Locations travel;
-    credentials do not — those stay an explicit `env_from_host_env` decision.
+    The SDK spawns a stdio child with only HOME/LOGNAME/PATH/SHELL/TERM/USER.
+    Locations travel; credentials do not — those stay an explicit
+    `env_from_host_env` decision.
     """
     monkeypatch.setenv("HIVELOOM_HOME", "/tmp/hl-home")
     monkeypatch.setenv("HIVELOOM_DB", "/tmp/hl-hive.db")
@@ -653,127 +655,9 @@ def test_mcp_tool_can_return_caller_artifacts(tmp_path: Path):
     assert "chart AUM registered" in result.content
 
 
-# --------------------------------------------------------------------------- #
-# Delegation lineage on the wire (client half)
-# --------------------------------------------------------------------------- #
-class _CapturingSession:
-    """Records what the adapter puts on the wire (sync: `_FakeBridge` inlines)."""
-
-    def __init__(self) -> None:
-        self.arguments: dict | None = None
-        self.meta: dict | None = None
-
-    def call_tool(self, name, arguments, timeout, *, meta=None):
-        self.arguments = arguments
-        self.meta = meta
-        return mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text="ok")])
-
-
-def _delegating_adapter(session: _CapturingSession, harness_id: str = "hl-caller"):
-    return McpToolAdapter(
-        bridge=_FakeBridge(),
-        session=session,
-        server_name="peer",
-        remote_name="run_child",
-        description="d",
-        input_schema={},
-        transport="stdio",
-        timeout=5.0,
-        harness_id=harness_id,
-    )
-
-
-def test_adapter_sends_this_run_as_the_parent_lineage():
-    session = _CapturingSession()
-    adapter = _delegating_adapter(session)
-
-    adapter.run(text="hi", run_context={"run_id": "run_abc", "harness_id": "hl-ignored"})
-
-    assert session.meta == {
-        "hiveloom": {
-            "kind": "delegation",
-            "parent_run_id": "run_abc",
-            "parent_harness_id": "hl-caller",
-            "depth": 1,
-            "chain": ["hl-caller"],
-        }
-    }
-    # The injected run context is hiveloom's, not the remote tool's input.
-    assert session.arguments == {"text": "hi"}
-
-
-def test_adapter_extends_an_inherited_delegation_chain():
-    """Depth and chain grow by one hop, which is what bounds the graph and
-    lets the callee spot itself in it."""
-    session = _CapturingSession()
-    adapter = _delegating_adapter(session, harness_id="hl-mid")
-
-    adapter.run(
-        run_context={
-            "run_id": "run_abc",
-            "lineage": {
-                "kind": "delegation",
-                "parent_run_id": "run_root",
-                "depth": 2,
-                "chain": ["hl-root", "hl-up"],
-            },
-        }
-    )
-
-    lineage = session.meta["hiveloom"]
-    assert lineage["depth"] == 3
-    assert lineage["chain"] == ["hl-root", "hl-up", "hl-mid"]
-
-
-def test_adapter_ignores_a_fork_lineage_when_counting_depth():
-    """A fork is not a delegation hop: only `kind: delegation` extends a chain."""
-    session = _CapturingSession()
-    adapter = _delegating_adapter(session)
-
-    adapter.run(
-        run_context={
-            "run_id": "run_abc",
-            "lineage": {"kind": "fork", "parent_run_id": "run_p", "forked_at_seq": 4},
-        }
-    )
-
-    assert session.meta["hiveloom"]["depth"] == 1
-
-
-def test_adapter_sends_no_lineage_outside_a_run():
-    session = _CapturingSession()
-    adapter = _delegating_adapter(session)
-
-    adapter.run(run_context={})
-
-    assert session.meta is None
-
-
-def test_registry_gives_adapters_the_calling_harness_identity(harness_dir: Path):
-    """The chain is written in Hive keys, so the adapter must carry
-    `spec.identity` — not the harness's directory name or display name."""
-    construct.set_field(
-        harness_dir, "mcp_servers",
-        _mcp_servers_yaml(
-            [{"name": "echo", "command": sys.executable, "args": [FIXTURE],
-              "timeout_seconds": 10.0}]
-        ),
-    )
-    spec = load_spec(harness_dir)
-    registry = build_registry(spec, harness_dir)
-    try:
-        adapter = registry.get("mcp__echo__echo")
-        meta = adapter._delegation_meta({"run_id": "run_1"})
-    finally:
-        registry.close()
-
-    assert meta["hiveloom"]["chain"] == [spec.identity]
-    assert meta["hiveloom"]["parent_harness_id"] == spec.identity
-
-
-def test_flatten_keeps_a_peer_run_result_readable_for_the_model():
-    """The run tool's envelope carries artifacts for the caller; the model must
-    still get the run result as plain JSON, without the envelope."""
+def test_flatten_keeps_a_structured_result_readable_for_the_model():
+    """The envelope carries artifacts for the caller; the model must still get
+    the rest of the structured result as plain JSON, without the envelope."""
     structured = {
         "status": "success",
         "output": "done",

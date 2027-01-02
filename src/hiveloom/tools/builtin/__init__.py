@@ -4,8 +4,8 @@ All builtins are sandboxed to the harness working directory (files) or an
 allowlist (shell). ``shell`` is disabled unless the spec provides an allowlist.
 ``file_read``/``file_write`` are further refused the runtime-private path set
 (``.hiveloom/``, ``.env*``, the trace dir, the Hive and user-level state) via
-``safe_path`` — a model can no more read its own harness's auth store or
-credentials through a tool call than an HTTP caller can through `input_file`.
+``safe_path``: a model cannot read its own harness's runtime state or
+credentials through a tool call.
 """
 
 from __future__ import annotations
@@ -34,24 +34,24 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 
 from hiveloom import ext
-from hiveloom.catalog import (
+from hiveloom.harness.catalog import (
     BLOCKED_SHELL_ARGUMENTS,
     BLOCKED_SHELL_BINARIES,
     BUILTIN_TOOLS,
     EXTRA_ARGS_SAFE_BINARIES,
     parse_shell_rule,
 )
-from hiveloom.confine import (
+from hiveloom.harness.package import is_sensitive_path
+from hiveloom.runtime.context.notes import DEFAULT_MAX_NOTES, NotesTool
+from hiveloom.runtime.context.spill import TRANSFORM_MAX_PATTERN_CHARS, SpillError, compile_pattern
+from hiveloom.runtime.safety.confine import (
     NONE,
     PORTABLE_VARIABLE_ARGV,
     ConfinementUnavailable,
     resolve_backend,
     run_confined,
 )
-from hiveloom.context.notes import DEFAULT_MAX_NOTES, NotesTool
-from hiveloom.context.spill import TRANSFORM_MAX_PATTERN_CHARS, SpillError, compile_pattern
-from hiveloom.package import is_sensitive_path
-from hiveloom.private import RunBoundary, env_files, is_private
+from hiveloom.runtime.safety.private import RunBoundary, env_files, is_private
 from hiveloom.spec.schema import (
     BuiltinToolRef,
     ConfinementConfig,
@@ -91,7 +91,7 @@ def _path_write_lock(target: Path) -> threading.Lock:
     key = str(target)
     with _WRITE_LOCKS_GUARD:
         return _WRITE_LOCKS.setdefault(key, threading.Lock())
-#: Defined in :mod:`hiveloom.catalog` so spec validation refuses a rule the
+#: Defined in :mod:`hiveloom.harness.catalog` so spec validation refuses a rule the
 #: runtime would refuse to build or to run, rather than letting it fail at run
 #: time; the run-time checks stay as the second line.
 _BLOCKED_SHELL_BINARIES = BLOCKED_SHELL_BINARIES
@@ -118,8 +118,7 @@ def safe_path(
     live ``ANTHROPIC_API_KEY`` in any real deployment) both live INSIDE it.
     This check is default-on here — the one chokepoint every caller
     (``file_read``/``file_write`` below, the evolver's code-change
-    containment, the HTTP control plane's ``input_file``) already goes
-    through for containment — so nothing has to remember a second check.
+    containment) already goes through for containment — so nothing has to remember a second check.
     ``trace_dir`` is optional only because a caller without a loaded spec
     (there is none today, but ``safe_path`` doesn't require one) has
     nothing to pass; every current caller resolves and supplies it, so a
@@ -725,7 +724,7 @@ class LoadSkillTool(Tool):
 
     def run(self, name: str = "", **_: Any) -> str:
         from hiveloom.errors import SpecError
-        from hiveloom.skills import skill_body
+        from hiveloom.runtime.skills import skill_body
 
         wanted = (name or "").strip()
         if wanted not in self._skills:
@@ -742,7 +741,7 @@ class ShellTool(Tool):
 
     The allowlist answers *which* command may run; ``spec.confinement`` answers
     what it may do once it runs. Both are checked here, in that order, and the
-    spawn itself goes through :func:`hiveloom.confine.run_confined`.
+    spawn itself goes through :func:`hiveloom.runtime.safety.confine.run_confined`.
     """
 
     def __init__(
@@ -773,7 +772,7 @@ class ShellTool(Tool):
         # gets to see: the journal records every tool result in full, the spill
         # store beside it holds the ones too large to inline, and the Hive holds
         # every earlier run. One resolver decides what that set is — see
-        # :mod:`hiveloom.private`.
+        # :mod:`hiveloom.runtime.safety.private`.
         self._masked = private_paths or [base / ".hiveloom"]
         self._run_boundary = run_boundary
         if trace_root is not None and trace_root not in self._masked:
@@ -952,7 +951,7 @@ def _is_recursive_reader(parts: list[str]) -> bool:
 def _parse_shell_rule(rule: Any) -> tuple[list[str], bool]:
     """Normalize a strict legacy command or a structured argv rule.
 
-    The rules live in :func:`hiveloom.catalog.parse_shell_rule` so that
+    The rules live in :func:`hiveloom.harness.catalog.parse_shell_rule` so that
     ``hiveloom validate`` rejects the same specs this constructor would.
     """
     try:
@@ -1563,8 +1562,8 @@ class ProposeMemoryTool(Tool):
         is caught before this), so it gets its own id rather than silently
         replacing an entry a reviewer already accepted.
         """
-        from hiveloom.construct import memory_slug
         from hiveloom.errors import SpecError
+        from hiveloom.harness.construct import memory_slug
 
         try:
             slug = memory_slug(title)

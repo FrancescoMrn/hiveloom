@@ -101,8 +101,7 @@ def test_file_read_still_allows_ordinary_harness_files(tmp_path: Path):
 
 def test_file_read_refuses_configured_trace_dir(tmp_path: Path):
     """Fix-round-3 regression: a reconfigured (non-default) trace directory
-    must be refused via file_read too, not just via the HTTP control
-    plane's input_file.
+    must be refused via file_read too.
     """
     (tmp_path / "run_logs").mkdir()
     (tmp_path / "run_logs" / "run_x.jsonl").write_text('{"type": "run_started"}\n')
@@ -142,10 +141,8 @@ def test_file_tools_consume_the_runtime_private_path_resolver(
 
 
 def test_safe_path_refuses_configured_trace_dir_case_insensitively(tmp_path: Path):
-    """`trace_dir` is opt-in (only the HTTP control plane currently has a
-    spec loaded to supply it — file_read/file_write don't pass one, so they
-    fall back to the `.hiveloom/`-only coverage above), but `safe_path`
-    itself must honor it correctly, case-insensitively, when given one.
+    """`trace_dir` is optional, because a caller without a loaded spec has none
+    to give, but `safe_path` must honor it, case-insensitively, when it is given.
     """
     (tmp_path / "MyLogs").mkdir()
     (tmp_path / "MyLogs" / "run_x.jsonl").write_text('{"type": "run_started"}\n')
@@ -483,7 +480,7 @@ def test_transforms_can_be_switched_off_for_a_control_arm(tmp_path: Path):
     The loop activates the spill tools by name, so a tool that was never
     registered is never offered — no loop-side switch is needed.
     """
-    from hiveloom import construct
+    from hiveloom.harness import construct
     from hiveloom.spec.loader import load_spec
 
     directory = tmp_path / "h"
