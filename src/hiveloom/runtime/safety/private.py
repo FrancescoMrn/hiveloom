@@ -2,9 +2,9 @@
 
 A run leaves state on disk that belongs to the runtime rather than to the task:
 the journal (which records every tool result in full), the spill store beside
-it, the Hive, the trust and authorized-key stores, and the credentials the
-harness runs with. None of it is task input, and all of it is exactly what an
-injected instruction would ask a tool to fetch and hand back to a remote model.
+it, the Hive, the trust store, and the credentials the harness runs with. None
+of it is task input, and all of it is exactly what an injected instruction
+would ask a tool to fetch and hand back to a remote model.
 
 Before this module the answer lived in three places — ``file_read``'s path
 check, the packager's exclusion list, and the shell tool's own idea of what to
@@ -14,25 +14,26 @@ shared by everything that masks, refuses, writes, or reports these paths.
 
 Two consumers, two enforcement mechanisms:
 
-* :mod:`hiveloom.confine` masks these paths inside the OS sandbox, so a spawned
+* :mod:`hiveloom.runtime.safety.confine` masks these paths inside the OS sandbox, so a spawned
   process cannot reach them at all — including through a symlink, because a
   mask is applied to the resolved target.
 * :mod:`hiveloom.tools.builtin` refuses arguments and file-tool paths that
   resolve into them, which is what holds on a machine with no sandbox.
 
 The boundary is deliberately one-way for spill objects:
-:mod:`hiveloom.context.spill`'s retrieval tools are the *only* sanctioned route
+:mod:`hiveloom.runtime.context.spill`'s retrieval tools are the *only* sanctioned route
 back into a model request, and they carry a per-run authorization the
 filesystem does not.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from hiveloom.package import resolve_trace_dir
+from hiveloom.harness.package import resolve_trace_dir
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from hiveloom.spec.schema import HarnessSpec
@@ -62,6 +63,15 @@ class RunBoundary:
     hive_path: Path
     home: Path
     trust_store: Path
+    workdir: Path | None = None
+    #: Further private state the caller knows about: a server's session store,
+    #: and the other harnesses it serves.
+    extra: tuple[Path, ...] = ()
+
+    @property
+    def effective_workdir(self) -> Path:
+        """Per-run working directory for tools/verifiers (defaults to ``base``)."""
+        return self.workdir if self.workdir is not None else self.base
 
     @classmethod
     def resolve(
@@ -71,11 +81,13 @@ class RunBoundary:
         *,
         trace_dir: str | Path | None = None,
         hive_path: str | Path | None = None,
+        workdir: str | Path | None = None,
+        private_paths: Iterable[str | Path] = (),
     ) -> RunBoundary:
         """Resolve the actual paths this run will use, including overrides."""
         from hiveloom.logging.hive import default_db_path
         from hiveloom.paths import hiveloom_home
-        from hiveloom.trust import trust_store_path
+        from hiveloom.runtime.safety.trust import trust_store_path
 
         root = Path(base).expanduser().resolve()
         if trace_dir is not None:
@@ -96,6 +108,12 @@ class RunBoundary:
         database = database.resolve()
         home = hiveloom_home().expanduser().resolve()
         trust_store = trust_store_path().expanduser().resolve()
+        resolved_workdir: Path | None = None
+        if workdir is not None:
+            wd = Path(workdir).expanduser()
+            wd = wd if wd.is_absolute() else Path.cwd() / wd
+            wd.mkdir(parents=True, exist_ok=True)
+            resolved_workdir = wd.resolve()
         return cls(
             base=root,
             trace_dir=traces,
@@ -103,19 +121,22 @@ class RunBoundary:
             hive_path=database,
             home=home,
             trust_store=trust_store,
+            workdir=resolved_workdir,
+            extra=tuple(Path(path).expanduser().resolve() for path in private_paths),
         )
 
     @property
     def trace_dir_relative(self) -> Path | None:
-        """Trace directory relative to the harness, when it is inside it."""
+        """Trace directory relative to the active workdir, when it is inside it."""
         try:
-            return self.trace_dir.relative_to(self.base)
+            return self.trace_dir.relative_to(self.effective_workdir)
         except ValueError:
             return None
 
     def private_paths(self) -> list[Path]:
         """Return the current private set, re-discovering credential files."""
         database = self.hive_path
+        active_wd = self.effective_workdir
         candidates = [
             self.base / ".hiveloom",
             self.trace_dir,
@@ -128,7 +149,10 @@ class RunBoundary:
                 for suffix in ("-wal", "-shm", "-journal")
             ),
             *env_files(self.base),
+            *self.extra,
         ]
+        if active_wd != self.base:
+            candidates.extend([active_wd / ".hiveloom", *env_files(active_wd)])
         resolved: list[Path] = []
         for path in candidates:
             candidate = path.resolve()
@@ -190,7 +214,7 @@ def is_private(
         return True
     if base is None:
         return False
-    from hiveloom.package import is_sensitive_path
+    from hiveloom.harness.package import is_sensitive_path
 
     try:
         relative = target.relative_to(Path(base).resolve())

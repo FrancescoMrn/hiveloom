@@ -4,23 +4,27 @@ from __future__ import annotations
 
 import json
 import platform
+import sqlite3
+import sys
 import time
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from hiveloom import confine, construct, runner
 from hiveloom.cli import app
-from hiveloom.confine import ConfinementUnavailable, run_confined
 from hiveloom.evolve.evolver import gate
 from hiveloom.evolve.proposals import MutationProposal
+from hiveloom.harness import construct
 from hiveloom.logging.journal import read_events
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.safety import confine
+from hiveloom.runtime.safety.confine import ConfinementUnavailable, run_confined
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import ConfinementConfig
 from hiveloom.tools.builtin import ShellTool
-from hiveloom.tools.registry import ToolError
+from hiveloom.tools.registry import ToolError, _python_runtime_links, _python_runtime_roots
 from hiveloom.verify.builtin import CommandSucceedsVerifier
 
 cli = CliRunner()
@@ -394,6 +398,67 @@ def test_the_sandbox_masks_the_home_directory(tmp_path: Path, monkeypatch):
         assert str(home) not in exposed
 
 
+def test_an_interpreter_link_under_home_is_exposed_as_the_link_alone(
+    tmp_path: Path, monkeypatch
+):
+    """uv's layout: ``cpython-3.13`` is a link to ``cpython-3.13.16`` under HOME.
+
+    Exec has to cross the link, so the policy names it — and nothing else: the
+    home mask stays, the directory holding the link stays hidden, and a link
+    already inside a readable root is not named twice. Asserted on both
+    backends' policies, so the home rule itself is what is being checked.
+    """
+    root = tmp_path.resolve()
+    home, work, scratch = root / "home", root / "work", root / "scratch"
+    pythons = home / ".local" / "share" / "uv" / "python"
+    real = pythons / "cpython-3.13.16"
+    (real / "bin").mkdir(parents=True)
+    (real / "bin" / "python3.13").write_text("")
+    (real / "bin" / "python3").symlink_to("python3.13")
+    link = pythons / "cpython-3.13"
+    link.symlink_to(real.name)
+    (pythons / ".lock").write_text("")
+    work.mkdir()
+    scratch.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    hops = confine.symlink_hops(link / "bin" / "python3")
+    assert hops == [link, real / "bin" / "python3"]
+    # An absolute link into the chain is followed from the root it names.
+    alias = root / "alias"
+    alias.symlink_to(link / "bin")
+    assert confine.symlink_hops(alias / "python3") == [alias, *hops]
+
+    profile = confine._sandbox_profile(
+        work, ConfinementConfig(), scratch, [], ro_allow=[real], ro_links=hops
+    )
+    rules = profile.replace(")(", ")\n(").splitlines()
+    home_deny = rules.index(f'(deny file-read* (subpath "{home}"))')
+    link_rule = rules.index(f'(allow file-read-metadata (literal "{link}"))')
+    assert link_rule > home_deny
+    assert [r for r in rules if f'"{link}"' in r] == [rules[link_rule]]
+    assert f'(subpath "{pythons}")' not in profile
+    assert ".lock" not in profile
+    assert "python3\"" not in profile  # inside the readable root already
+
+    argv = confine._bwrap_argv(
+        ["/bin/true"],
+        cwd=work,
+        config=ConfinementConfig(),
+        scratch=scratch,
+        mask=[],
+        ro_allow=[real],
+        ro_links=hops,
+    )
+    tmpfs = argv.index(str(home)) - 1
+    assert argv[tmpfs] == "--tmpfs"
+    recreated = argv.index(str(link))
+    assert argv[recreated - 2 : recreated] == ["--symlink", real.name]
+    assert recreated > tmpfs
+    assert str(pythons) not in argv
+    assert str(real / "bin" / "python3") not in argv
+
+
 @sandboxed
 def test_the_sandboxs_tmp_is_private(tmp_path: Path):
     # Another process's temporary files are not part of the machine a confined
@@ -410,6 +475,35 @@ def test_the_sandboxs_tmp_is_private(tmp_path: Path):
         assert "someone else" not in result.output
     finally:
         leftover.unlink()
+
+
+@sandboxed
+def test_a_database_opens_without_exposing_what_surrounds_the_working_directory(tmp_path: Path):
+    """SQLite stats every parent of its file, so a hidden parent made all of
+    them unopenable. Allowing that must not make the parent readable."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "neighbour.txt").write_text("someone else's")
+    database = sqlite3.connect(work / "data.db")
+    with database:
+        database.execute("CREATE TABLE t (a)")
+    database.close()
+    probe = (
+        "import os, sqlite3\n"
+        "print(sqlite3.connect('data.db').execute('SELECT count(*) FROM t').fetchone())\n"
+        f"for act in (lambda: os.listdir({str(tmp_path)!r}),"
+        f" lambda: open({str(tmp_path / 'neighbour.txt')!r}).read()):\n"
+        "    try: print('LEAK', act())\n"
+        "    except OSError: print('hidden')\n"
+    )
+    result = run_confined(
+        [sys.executable, "-c", probe],
+        cwd=work,
+        config=ConfinementConfig(),
+        ro_allow=_python_runtime_roots(),
+        ro_links=_python_runtime_links(),
+    )
+    assert result.stdout.split() == ["(0,)", "hidden", "hidden"], result.stderr
 
 
 @sandboxed
@@ -583,7 +677,7 @@ def test_an_endless_writer_is_bounded_by_the_timeout_not_by_storage(tmp_path: Pa
 
 
 def test_the_shell_argv_matches_the_platform():
-    from hiveloom.confine import shell_argv
+    from hiveloom.runtime.safety.confine import shell_argv
 
     argv = shell_argv("echo hi")
     assert argv[-1] == "echo hi"
@@ -608,7 +702,7 @@ def test_a_mask_never_swallows_the_working_directory(tmp_path: Path):
 def test_forged_and_leaked_handles_grant_nothing(tmp_path: Path):
     # Even with the store's real layout in hand, a handle is not a capability:
     # a later run resolves only what it minted or was explicitly granted.
-    from hiveloom.context.spill import SpillError, SpillStore
+    from hiveloom.runtime.context.spill import SpillError, SpillStore
     from hiveloom.spec.schema import ToolResultsConfig
 
     config = ToolResultsConfig(

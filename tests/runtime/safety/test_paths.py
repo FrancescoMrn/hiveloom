@@ -8,7 +8,8 @@ that the working directory; it now counts as unset.
 
 from __future__ import annotations
 
-from hiveloom import paths, trust
+from hiveloom import paths
+from hiveloom.runtime.safety import trust
 
 
 def test_empty_home_is_unset(monkeypatch, tmp_path):

@@ -15,9 +15,11 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import confine, construct, runner
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
-from hiveloom.private import RunBoundary, is_private, runtime_private_paths
+from hiveloom.runtime import runner
+from hiveloom.runtime.safety import confine
+from hiveloom.runtime.safety.private import RunBoundary, is_private, runtime_private_paths
 from hiveloom.spec.loader import load_spec
 from hiveloom.verify.builtin import CommandSucceedsVerifier
 

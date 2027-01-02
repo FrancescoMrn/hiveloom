@@ -7,10 +7,11 @@ inspected first, and matched secrets are redacted or the request is refused.
 It is defence in depth, not the primary control. Pattern matching cannot
 recognise arbitrary sensitive text — a previous run's customer data is not
 shaped like a credential — which is why path isolation
-(:mod:`hiveloom.private`, :mod:`hiveloom.confine`) stays the boundary that
-actually closes the exfiltration path. What this catches is the narrow, common
-case that isolation cannot: a credential that reached the conversation through
-a legitimate read, a hook, or the task input itself.
+(:mod:`hiveloom.runtime.safety.private`, :mod:`hiveloom.runtime.safety.confine`)
+stays the boundary that actually closes the exfiltration path. What this
+catches is the narrow, common case that isolation cannot: a credential that
+reached the conversation through a legitimate read, a hook, or the task input
+itself.
 
 Two sources of rules:
 
@@ -50,6 +51,7 @@ CREDENTIAL_PATTERNS: tuple[tuple[str, str], ...] = (
     ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
     ("google_api_key", r"\bAIza[0-9A-Za-z_\-]{35}\b"),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    ("hiveloom_cloud_token", r"\bhl_(?:proxy|live|link)_[A-Za-z0-9_\-]{12,}"),
     ("bearer_header", r"(?i)\bauthorization\s*:\s*bearer\s+[A-Za-z0-9._\-]{16,}"),
 )
 

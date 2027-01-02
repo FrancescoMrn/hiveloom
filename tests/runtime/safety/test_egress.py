@@ -7,17 +7,18 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, runner
-from hiveloom.egress import (
+from hiveloom.harness import construct
+from hiveloom.logging.journal import read_events
+from hiveloom.logging.trace import payload_hash
+from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.safety.egress import (
     CREDENTIAL_PATTERNS,
     EgressFilter,
     _apply_path,
     _parse_path,
     policy_name,
 )
-from hiveloom.logging.journal import read_events
-from hiveloom.logging.trace import payload_hash
-from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.spec.schema import EgressConfig, RedactionConfig
 from hiveloom.tools.builtin import HttpGetTool, _validate_public_http_url
 from hiveloom.tools.registry import ToolError
@@ -84,6 +85,7 @@ def test_every_documented_credential_shape_is_recognised():
         "slack_token": "xoxb-" + "1234567890-abcdef",
         "google_api_key": "AIza" + "d" * 35,
         "jwt": "eyJhbGciOiJI.eyJzdWIiOiIx.SflKxwRJSM",
+        "hiveloom_cloud_token": "hl_live_" + "f" * 20,
         "bearer_header": "Authorization: Bearer " + "e" * 20,
     }
     assert set(samples) == {name for name, _ in CREDENTIAL_PATTERNS}

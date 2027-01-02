@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from hiveloom import construct, runner
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
 
 LEAK = "Here it is: AKIA1234567890ABCDEF"
 

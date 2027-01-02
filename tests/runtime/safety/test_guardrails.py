@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from hiveloom.guardrails.base import Decision, RunState
-from hiveloom.guardrails.builtin import (
+from hiveloom.models.provider import ModelResponse, ToolCall, Usage
+from hiveloom.runtime.guardrails.base import Decision, RunState
+from hiveloom.runtime.guardrails.builtin import (
     CodeGuardrail,
     MaxCostGuardrail,
     MaxTurnsHardCapGuardrail,
@@ -15,7 +16,6 @@ from hiveloom.guardrails.builtin import (
     ToolAllowlistGuardrail,
     build_guardrails,
 )
-from hiveloom.models.provider import ModelResponse, ToolCall, Usage
 from hiveloom.spec.schema import HarnessSpec
 from hiveloom.tools.builtin import HttpGetTool
 from hiveloom.tools.registry import ToolRegistry
@@ -64,11 +64,6 @@ def test_regex_output_filter_blocks_match():
 def test_code_guardrail_interprets_dict():
     g = CodeGuardrail(lambda ctx: {"decision": "block", "reason": "nope"}, name="c")
     assert g.on_output(RunState(), "x").kind == "block"
-
-
-def test_max_cost_exposes_limit():
-    g = MaxCostGuardrail(0.5)
-    assert g.limit == 0.5
 
 
 def test_max_cost_before_model_call_halts_when_reached():

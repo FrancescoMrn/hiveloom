@@ -1,6 +1,6 @@
 """Guardrails: safety hooks around the agent loop. Frozen from evolution."""
 
-from hiveloom.guardrails.base import (
+from hiveloom.runtime.guardrails.base import (
     Allow,
     Block,
     Decision,

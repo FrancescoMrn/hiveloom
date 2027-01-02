@@ -289,6 +289,64 @@ def _real_home() -> Path | None:
     return path if path.is_absolute() and path != Path("/") and path.is_dir() else None
 
 
+def symlink_hops(path: str | Path, *, limit: int = 40) -> list[Path]:
+    """Every symbolic link crossed while resolving ``path``, as the link itself.
+
+    ``Path.resolve()`` answers where a path ends up; a sandbox also has to know
+    what it passes *through*. A uv-managed interpreter is the usual case: a
+    venv's ``bin/python`` points into ``cpython-3.13-…``, which is itself a link
+    to ``cpython-3.13.16-…``. Each returned path names the link, not its target,
+    and every directory above it is a real one — the form a policy rule needs.
+    ``limit`` mirrors the kernel's bound on links followed in one lookup.
+    """
+    raw = Path(path)
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    hops: list[Path] = []
+    current = Path(raw.anchor)
+    remaining = list(raw.parts[1:])
+    while remaining:
+        part = remaining.pop(0)
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        if not candidate.is_symlink():
+            current = candidate
+            continue
+        if len(hops) >= limit:
+            break
+        try:
+            target = Path(os.readlink(candidate))
+        except OSError:
+            break
+        hops.append(candidate)
+        if target.is_absolute():
+            current = Path(target.anchor)
+            remaining = [*target.parts[1:], *remaining]
+        else:
+            remaining = [*target.parts, *remaining]
+    return hops
+
+
+def _hidden_links(
+    links: Sequence[Path], home: Path, visible: Sequence[Path]
+) -> list[Path]:
+    """The links under ``home`` that the home mask would otherwise swallow.
+
+    A link inside a directory the command can already see (the harness, its
+    scratch, an ``ro_allow`` root) needs nothing more, so only the remainder is
+    exposed — and only as the link itself, never the directory holding it.
+    """
+    home_prefix = f"{home}/"
+    return [
+        link
+        for link in links
+        if str(link).startswith(home_prefix)
+        and not any(str(link).startswith(f"{root}/") for root in visible)
+    ]
+
+
 def _child_environment(config: ConfinementConfig, tmpdir: str) -> dict[str, str]:
     env = {name: os.environ[name] for name in _BASE_ENV if name in os.environ}
     env.setdefault("PATH", _FALLBACK_PATH)
@@ -353,6 +411,8 @@ def _bwrap_argv(
     config: ConfinementConfig,
     scratch: Path,
     mask: list[Path],
+    ro_allow: Sequence[Path] = (),
+    ro_links: Sequence[Path] = (),
 ) -> list[str]:
     """Wrap ``argv`` for bubblewrap.
 
@@ -369,12 +429,28 @@ def _bwrap_argv(
         "--proc", "/proc",
         "--tmpfs", "/tmp",
     ]
+    for allowed in ro_allow:
+        if str(allowed).startswith("/tmp/"):
+            wrapped += ["--ro-bind", str(allowed), str(allowed)]
     home = _real_home() if config.hide_home else None
     if home is not None:
         # Read-only is not enough for the one directory that holds SSH keys,
         # cloud credentials, shell history and the Hive. An empty tmpfs over it
         # is; the harness directory is bound back in below if it lives there.
+        home_resolved = home.resolve()
         wrapped += ["--tmpfs", str(home)]
+        for allowed in ro_allow:
+            if str(allowed).startswith(f"{home_resolved}/"):
+                wrapped += ["--ro-bind", str(allowed), str(allowed)]
+        # A link on the way to an allowed root (uv's minor-version interpreter
+        # link) is recreated inside the tmpfs, pointing where it did: the
+        # command can follow it, and nothing else in its directory appears.
+        visible = [cwd, scratch.resolve(), *ro_allow]
+        for link in _hidden_links(ro_links, home_resolved, visible):
+            try:
+                wrapped += ["--symlink", os.readlink(link), str(link)]
+            except OSError:
+                continue
     # The scratch directory serves as HOME and TMPDIR, so it has to survive the
     # tmpfs that just masked /tmp — bound back in, writable, and removed with
     # the rest of the temporary directory when the call returns.
@@ -432,7 +508,12 @@ def _sb_path(path: Path) -> str:
 
 
 def _sandbox_profile(
-    cwd: Path, config: ConfinementConfig, scratch: Path, mask: list[Path]
+    cwd: Path,
+    config: ConfinementConfig,
+    scratch: Path,
+    mask: list[Path],
+    ro_allow: Sequence[Path] = (),
+    ro_links: Sequence[Path] = (),
 ) -> str:
     """A seatbelt profile: readable everywhere, writable almost nowhere.
 
@@ -460,7 +541,12 @@ def _sandbox_profile(
                        Path(tempfile.gettempdir()).resolve()}
     for temporary_root in sorted(temporary_roots):
         lines.append(f"(deny file-read* file-write* (subpath {_sb_literal(str(temporary_root))}))")
-    lines.append(f"(allow file-read* {cwd_rule} {scratch_rule})")
+    readable = [
+        _sb_path(path)
+        for path in ro_allow
+        if any(str(path).startswith(f"{root}/") for root in temporary_roots)
+    ]
+    lines.append(f"(allow file-read* {' '.join([cwd_rule, scratch_rule, *readable])})")
     home = _real_home() if config.hide_home else None
     if home is not None and cwd != home:
         # Seatbelt has no tmpfs, so the equivalent is a read denial with the
@@ -468,11 +554,27 @@ def _sandbox_profile(
         lines.append(f"(deny file-read* (subpath {_sb_literal(str(home.resolve()))}))")
         carved = [
             rule
-            for rule, path in ((cwd_rule, cwd), (scratch_rule, scratch.resolve()))
+            for rule, path in (
+                (cwd_rule, cwd),
+                (scratch_rule, scratch.resolve()),
+                *((_sb_path(p), p) for p in ro_allow),
+            )
             if str(path).startswith(f"{home.resolve()}/")
         ]
         if carved:
             lines.append(f"(allow file-read* {' '.join(carved)})")
+        # Following a link needs its metadata (readlink), not its contents nor
+        # its directory's listing; the target is still judged by its own rules.
+        links = _hidden_links(ro_links, home.resolve(), [cwd, scratch.resolve(), *ro_allow])
+        if links:
+            literals = " ".join(f"(literal {_sb_literal(str(link))})" for link in links)
+            lines.append(f"(allow file-read-metadata {literals})")
+    # Resolving a path stats each of its parents (SQLite does, before it opens a
+    # database), and the denials above hide those too. Their metadata only: what
+    # else a parent holds can still be neither listed nor read.
+    parents = sorted({*cwd.parents, *scratch.resolve().parents})
+    literals = " ".join(f"(literal {_sb_literal(str(parent))})" for parent in parents)
+    lines.append(f"(allow file-read-metadata {literals})")
     if config.writable:
         lines.append(f"(allow file-write* {' '.join(writable)})")
     else:
@@ -494,8 +596,15 @@ def _sandbox_exec_argv(
     config: ConfinementConfig,
     scratch: Path,
     mask: list[Path],
+    ro_allow: Sequence[Path] = (),
+    ro_links: Sequence[Path] = (),
 ) -> list[str]:
-    return ["sandbox-exec", "-p", _sandbox_profile(cwd, config, scratch, mask), *argv]
+    return [
+        "sandbox-exec",
+        "-p",
+        _sandbox_profile(cwd, config, scratch, mask, ro_allow=ro_allow, ro_links=ro_links),
+        *argv,
+    ]
 
 
 def run_confined(
@@ -505,6 +614,9 @@ def run_confined(
     config: ConfinementConfig,
     timeout: float | None = None,
     mask: Sequence[str | Path] = (),
+    ro_allow: Sequence[str | Path] = (),
+    ro_links: Sequence[str | Path] = (),
+    stdin_data: bytes | None = None,
 ) -> ConfinedResult:
     """Run ``argv`` under the strongest confinement this machine allows.
 
@@ -513,6 +625,12 @@ def run_confined(
     directory. Masking is a *kernel* control, so it holds only where a backend
     exists; :class:`hiveloom.tools.builtin.ShellTool` also refuses arguments
     naming those paths, which is the portable half of the same rule.
+
+    ``ro_allow`` names directories read back in under a hidden home or
+    temporary directory (``mask`` still wins inside them), and
+    ``ro_links`` the symbolic links (see :func:`symlink_hops`) the command must
+    be able to follow to reach them. A link is exposed as the link alone: its
+    directory stays hidden and its target is judged by the rules above.
 
     Raises :class:`ConfinementUnavailable` when ``mode: require`` cannot be
     met — the point of ``require`` is that an unconfined spawn never silently
@@ -539,6 +657,13 @@ def run_confined(
         for path in (Path(m).resolve() for m in mask)
         if path.exists() and path != directory and path not in directory.parents
     ]
+    allowed_ro = [
+        path for path in (Path(p).resolve() for p in ro_allow) if path.exists()
+    ]
+    # Deliberately not resolved: the rule has to name the link, not its target.
+    links = [
+        path for path in (Path(os.path.abspath(p)) for p in ro_links) if path.is_symlink()
+    ]
 
     with tempfile.TemporaryDirectory(prefix="hiveloom-run-") as tmpdir:
         # The scratch directory the command gets as HOME/TMPDIR is a subfolder,
@@ -548,11 +673,23 @@ def run_confined(
         env = _child_environment(config, str(scratch))
         if backend == BWRAP:
             command = _bwrap_argv(
-                argv, cwd=directory, config=config, scratch=scratch, mask=hidden
+                argv,
+                cwd=directory,
+                config=config,
+                scratch=scratch,
+                mask=hidden,
+                ro_allow=allowed_ro,
+                ro_links=links,
             )
         elif backend == SANDBOX_EXEC:
             command = _sandbox_exec_argv(
-                argv, cwd=directory, config=config, scratch=scratch, mask=hidden
+                argv,
+                cwd=directory,
+                config=config,
+                scratch=scratch,
+                mask=hidden,
+                ro_allow=allowed_ro,
+                ro_links=links,
             )
         else:
             command = list(argv)
@@ -564,13 +701,26 @@ def run_confined(
         process = subprocess.Popen(  # noqa: S603 - argv list, never a shell string
             command,
             cwd=str(directory),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             start_new_session=True,
             preexec_fn=_preexec(_limits(config)),  # noqa: PLW1509
         )
+        writer: threading.Thread | None = None
+        if stdin_data is not None and process.stdin is not None:
+            def _feed_stdin(stream: Any, payload: bytes) -> None:
+                try:
+                    with stream:
+                        stream.write(payload)
+                except (BrokenPipeError, OSError, ValueError):
+                    return
+
+            writer = threading.Thread(
+                target=_feed_stdin, args=(process.stdin, stdin_data), daemon=True
+            )
+            writer.start()
         out = _BoundedCapture(config.max_output_bytes)
         err = _BoundedCapture(config.max_output_bytes)
         readers = [
@@ -593,6 +743,8 @@ def run_confined(
         # unbounded tail on the configured timeout.
         for reader in readers:
             reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        if writer is not None:
+            writer.join(timeout=0.1)
         if any(reader.is_alive() for reader in readers):
             timed_out = True
             _kill_tree(process)
