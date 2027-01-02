@@ -7,64 +7,150 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://github.com/FrancescoMrn/hiveloom/blob/main/pyproject.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/FrancescoMrn/hiveloom/blob/main/LICENSE)
 
-**Turn a loose problem into an agent that improves from evidence.**
+**Deploy bounded AI workers that measurably improve from their own production
+mistakes.** No prompt babysitting, no retraining.
 
-**An agent is a model plus its harness.** hiveloom makes that harness a portable
-folder: instructions, tools, context, budgets, stopping rules, and acceptance
-checks. Start with a problem and examples of what matters, explore a solution,
-and run it against data. Each iteration leaves evidence for the next: results,
-validator feedback, costs, and failure patterns.
+hiveloom is for recurring work where a mistake costs money or time: reconciling
+invoices, triaging tickets, extracting compliance fields, normalizing a
+catalog, reading logs.
 
-A builder agent or human defines the operating boundary. An executor model
-works inside it; a research director can investigate the evidence and propose
-changes. The engine measures those changes, keeps safety policy frozen, and
-returns a proposal for review. Improvement is a measured outcome, never a
-promise that every iteration will win.
+- **An agent is a model plus its harness.** hiveloom makes the harness a
+  portable folder: instructions, tools, budgets, stopping rules, and the checks
+  that decide whether an answer counts.
+- **A strong model builds it; a small model runs it.** You pay for frontier
+  intelligence at build and improvement time. Daily traffic runs on a cheap or
+  local model inside the boundary.
+- **It learns from real use, and only when the evidence says so.** Failed and
+  struggling runs become test cases. A change is kept only if it wins on those
+  cases and does not regress on a sealed set it never saw.
+- **Safety does not evolve.** Budgets, redaction, confinement, and acceptance
+  checks stay frozen. Every improvement is a diff you can read.
 
-![Task success by model, raw versus the same model inside a hiveloom harness](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/01-task-success.png)
+![Claude Haiku 5.5 on long statements. No check: 83% right, $8.03 per 1,000, 37 seconds. With hiveloom's check: 98%, $8.62, 39 seconds. With rules in code as well: 100%, $3.39, 16 seconds.](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/05-rules-in-code.png)
 
-Same model, same prompt, same tool — the only difference is the harness. Claude
-Haiku goes from 3% to 65%; the three local models move by amounts that are noise
-at this sample size, and one is slightly worse. Which is the point:
-[the evidence is measured per task and model](#measured-performance), not
-assumed.
+Same model, same records. A check turns most wrong answers into a second try,
+and rules moved into code no longer cost tokens. On short, easy documents the
+model was right without help, so there the gain was only cost:
+[what we measured](#measured-performance).
 
-> **Status:** `1.4.0`. The spec, CLI, Python SDK, runtime, journal/Hive
-> memory, generation, gated evolution, packaging, MCP integration, and HTTP
-> serving surfaces are implemented, along with playbooks, structured artifacts,
-> run control, delegation between harnesses, run-scoped notes and durable
-> memory that is selected per task and learned through reviewed reflection,
-> signal-driven evolution that locates where failures concentrate and checks
-> every change against its own prediction, research programs in which a
-> director model improves a harness through experiments a deterministic engine
-> measures, and a tamper-evident run journal you
-> can fork from, replay, and read in [the workbench](#the-workbench).
+> **Release candidate:** `2.0.0` (package publication pending; `1.4.0` is the
+> latest on PyPI). The spec, CLI, Python SDK, runtime, run journal and Hive
+> memory, gated evolution, research programs, packaging, MCP tools, and HTTP
+> serving are implemented. The backend API, projects and self-improving mode
+> (`bootstrap` and autopilot) are new in this version.
 
-## From a problem to a measured solution
+## Who it is for
 
-You do not need a finished workflow to begin. Describe the job, supply a few
-representative requests, and identify what a good result should satisfy.
-Construct a first harness through the CLI or use `hiveloom generate` to draft
-one. With an eval, research can immediately compare candidates. Without one,
-[concepts mode](docs/research.md#11-concepts-mode-no-eval-only-what-you-care-about)
-drafts criteria and cases for your approval before experimenting.
+- **Operations teams:** messy, recurring work becomes a specialized worker
+  with hard cost caps, deterministic verification, and automatic rollback.
+- **AI and platform engineers:** small-model run cost, frontier-model
+  optimization, and improvements you review as a git diff instead of a
+  fine-tune.
+- **General-purpose agents:** an agent that solved a problem once hands the
+  repeat work to a specialist it can call over HTTP or from the CLI.
 
-1. **Frame the problem.** Define acceptance checks, permitted tools, mutable
-   fields, and a budget. A loose goal becomes an explicit evaluation contract.
-2. **Explore and measure.** Run cases, inspect the journal and `signal`, then
-   test hypotheses against the current harness on the same working cases.
-3. **Learn across iterations.** Use observed failures and case comparisons to
-   design the next candidate. Stop on the goal, limits, lack of progress, or
-   evidence that the allowed changes have reached a ceiling.
-4. **Review and repeat.** Confirm a candidate on sealed cases, review its
-   proposal, deploy it, and collect new runs and real-world outcomes to inform
-   another improvement cycle.
+## Why the usual options break
 
-[`ranked-retrieval`](harnesses/ranked-retrieval) walks through an existing eval
-and a vocabulary-gap research program. The offline
-[`research-lab`](tests/fixtures/harnesses/research-lab) demonstrates both eval
-and concepts modes without credentials. See [research programs](docs/research.md)
-for the complete loop, contract approval, budgets, and evidence limits.
+Recurring business work tends to hit one of three walls:
+
+- **A frontier agent on every run** handles the messy cases, but it is slow
+  and costly at volume, and nothing bounds what it does.
+- **A small model in a rigid workflow** is cheap on day one and brittle in
+  week two. Each new format or edge case means someone edits prompts by hand.
+- **Fine-tuning** needs ML infrastructure, produces weights you cannot diff or
+  audit, and ties you to one model checkpoint.
+
+hiveloom takes the fourth route: keep the model small, put the intelligence
+in a harness you can read, and let measured evidence change it.
+
+## How it works
+
+1. **Describe the job.** One sentence and a few example inputs are enough.
+   `hiveloom bootstrap` builds a first harness, its helper code, and a starting
+   test set.
+2. **Run it on real inputs.** Deterministic validators decide whether each
+   answer counts, and every run is written to a tamper-evident journal.
+3. **It collects its own lessons.** Failed runs, runs that struggled, and the
+   outcomes you label later join a living dataset.
+4. **It improves under a gate.** In the background a stronger model proposes a
+   fix and the engine measures it. The change is promoted, queued for your
+   review, or rolled back automatically if live results get worse.
+
+```bash
+export ANTHROPIC_API_KEY=sk-...        # the default provider
+
+# 1. Build a self-improving harness from a loose task.
+#    Autopilot spend is capped: --budget 10 --cycle-budget 1 (USD) by default.
+hiveloom bootstrap "Normalize messy invoice notices into canonical JSON" \
+  -o ./invoice-normalizer \
+  --example "INV #401 total EUR 1.250,50 due 15/01/2027" --json
+
+# 2. Run real inputs. Exit code 0 means the validators accepted the answer.
+hiveloom run ./invoice-normalizer --input-text "INV #402 from Acme, EUR 980,00" --json
+
+# 3. See what it learned, what it changed, and what it spent.
+hiveloom autopilot status ./invoice-normalizer --json
+```
+
+Improvement is a measured outcome, never a promise that every iteration wins.
+
+Other ways to start:
+
+- **Step by step, by hand:** the [five-minute quickstart](#five-minute-quickstart).
+- **A one-shot draft:** `hiveloom generate "<task>" -o ./dir --json`.
+- **You already have an eval:** follow
+  [`ranked-retrieval`](https://github.com/FrancescoMrn/hiveloom/tree/main/harnesses/ranked-retrieval)
+  and [research programs](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/research.md).
+- **Only a loose goal, no eval:**
+  [concepts mode](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/research.md#concepts-mode-when-you-have-no-eval)
+  drafts criteria and cases for your approval before experimenting. The offline
+  [`research-lab`](https://github.com/FrancescoMrn/hiveloom/tree/main/tests/fixtures/harnesses/research-lab)
+  shows it without credentials.
+
+## Use cases
+
+**Messy documents into clean records.** Invoices, claims, and notices arrive in
+every format.
+
+- You run `hiveloom bootstrap` with a few samples.
+- You get a worker that returns validated JSON, and that adds a new vendor
+  format to its own test set the first time it gets one wrong.
+
+**A queue checked against the system of record.** A support queue must be
+triaged every morning, with no ticket skipped and none invented.
+
+- You run the [`ticket-triage`](https://github.com/FrancescoMrn/hiveloom/tree/main/harnesses/ticket-triage)
+  demo: the harness reads tickets through an MCP server.
+- You get a report that a code validator compares with the ticket system. A
+  wrong report exits as a failure, never as a success.
+
+**A checked answer inside your product.** Your application needs one narrow AI
+step, and it must not return a wrong answer as if it were right.
+
+- You run `hiveloom serve ./invoice-normalizer`.
+- Your backend sends `POST /v1/runs` and gets the output, the validators'
+  verdicts, and the cost. Your users never see hiveloom.
+- With several harnesses, send plain words to `POST /v1/messages`: the project picks
+  the harness, fills in its fields, and asks when one is missing.
+
+[All three, with commands and what to check →](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/use-cases.md)
+
+## Is it a fit?
+
+Good fit:
+
+- The task repeats, and you can say what a correct answer looks like.
+- A small or local model should do the daily work.
+- A wrong answer must be caught, not returned as a success.
+
+Poor fit:
+
+- One-off, open-ended exploration. Use a general agent, then hand the
+  repeatable part to hiveloom.
+- Success cannot be checked by code at all.
+- A frontier model already meets the contract every time and cost is no
+  concern. The harness then buys a compliance floor, not accuracy
+  ([measured](#measured-performance)).
 
 ## Why hiveloom: task confinement
 
@@ -79,131 +165,78 @@ hiveloom harness starts with one job and declares its operating boundary:
 | **Acceptance** | Deterministic validators — not the model — decide whether an answer counts as success. |
 | **Change** | Evolution is limited to declared mutable fields; safety-critical fields stay frozen. |
 | **Evidence** | Every run is tied to the exact harness version and written to a checkable journal. |
-| **Help** | Optional delegation: a harness hands the task to a peer with better measured odds, verifies the answer itself, and charges the peer's cost to its own budget — or names the harness that fits. |
 
 The result is more reliable than a prompt and narrower than a general-purpose
 agent: a portable, versioned agent program for a task you can define and check.
-CLI edits and model-generated plans use the same transactional construction API,
-so invalid changes roll back instead of leaving a half-valid harness.
 
-The interface is agent-native on both sides. A builder agent can inspect the
-machine-readable schema and catalog, then create or change the harness through
-commands that all support `--json`. Once deployed, another agent can call that
-harness as an MCP tool and receive a structured, validator-checked result. The
-harness turns broad intelligence at build time into bounded, economical
-execution at run time.
-
-This is **task confinement**, not a claim that arbitrary hook code runs in a
-virtual machine. Builtin file access is rooted, shell commands are allowlisted,
-foreign harnesses are trust-gated, and containers can provide a stronger
-deployment boundary. Read [what a harness confines](docs/task-confinement.md)
-for the exact boundary.
-
-For prompt injection, the design confines consequences rather than claiming to
-recognize every malicious instruction: injected text cannot add capabilities,
-authorize spilled data, change frozen policy, or mark its own result successful,
-and every outbound boundary screens credentials and configured sensitive data.
-The runtime assumes input is untrusted: variable file-reading shell arguments
-run only behind an available OS sandbox, while a new HTTP destination needs an
-operator allow/deny decision. Repeated automation can pre-approve its hosts in
-the `http_get` declaration. These are runtime defaults, not another security
-profile a harness author has to assemble correctly.
+- **Agent-native on both sides.** A builder agent reads the machine-readable
+  schema and catalog, then creates or changes the harness through commands that
+  all support `--json`. Once deployed, your backend calls the harness over HTTP
+  and receives a structured, validator-checked result.
+- **Edits are transactional.** CLI edits and model-generated plans use the same
+  construction API, so an invalid change rolls back instead of leaving a
+  half-valid harness.
+- **What confinement is not.** It is not a claim that arbitrary hook code runs
+  in a virtual machine. Builtin file access is rooted, shell commands are
+  allowlisted, foreign harnesses are trust-gated, and containers can provide a
+  stronger deployment boundary. Read
+  [what a harness confines](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/task-confinement.md)
+  for the exact boundary.
+- **Prompt injection: confine the consequences.** The design does not claim to
+  recognize every malicious instruction. Injected text cannot add capabilities,
+  authorize spilled data, change frozen policy, or mark its own result
+  successful, and every outbound boundary screens credentials and configured
+  sensitive data.
+- **Input is assumed untrusted.** Variable file-reading shell arguments run
+  only behind an available OS sandbox, and a new HTTP destination needs an
+  operator allow/deny decision. Repeated automation can pre-approve its hosts
+  in the `http_get` declaration. These are runtime defaults, not a security
+  profile an author has to assemble correctly.
 
 The *hive* is the collective memory of runs. The *loom* turns task intent and
 that evidence into an improvable harness.
 
 ## Measured performance
 
-Three checked-in evaluations live in [`evals/`](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/README.md), each with its
-harnesses, scoring code, and committed results. They answer three different
-questions, and the answers are not the same.
+Two reports, and the full version of both is in
+[Benchmarks](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/benchmarks.md).
 
-### 1. Does a harness rescue a weak model? (article-extractor)
+### Current models
 
-The [article-extractor benchmark](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/article-extractor/RESULTS.md) evaluates 32
-live URLs over three epochs (96 runs per arm). Raw and harness arms use the same
-prompt and fetch tool; the difference is the harness scaffolding.
+Claude Haiku 5.5, Sonnet 5.6 and Opus 5.6, December 2026. The task: reconcile a
+supplier's statement of about 180 lines with the books.
 
-| Model / arm | Task success | Hallucination | Cost per success | p50 latency |
-|---|---:|---:|---:|---:|
-| Claude Haiku 4.5, raw | 3% | 96% | $0.2212 | 5.8s |
-| Claude Haiku 4.5 + hiveloom | **65%** | **11%** | **$0.0186** | 10.3s |
-| Claude Sonnet 5, raw baseline | 100% | 0% | $0.0073 | 6.4s |
-| Qwen 3 4B, raw / harness | 58% / **69%** | 19% / 16% | local | 3.9s / 6.3s |
-| Qwen 3.6 35B, raw / harness | 75% / **84%** | 16% / **0%** | local | 13.5s / 16.4s |
-| Gemma 4 12B, raw / harness | **92%** / 90% | 1% / **0%** | local | 26.2s / 9.3s |
+**A check makes a small model dependable.** It refuses a wrong answer, says why,
+and asks again:
 
-The Haiku harness gained 61.5 percentage points over raw Haiku and cut cost per
-successful result by 12×. Read the rest of the table before generalising from
-that: **Haiku's is the only delta that survives a paired test over the 32 URLs**
-(p < 0.0001); the three local models move by 10 points or less, which is noise
-at this sample size, and Gemma is slightly worse harnessed. Scaffolding rescues
-a model that cannot hold the output contract. It does not improve one that
-already can — and it did not beat raw Sonnet, which wins outright on both
-success and cost.
+![A grid of 270 runs of Claude Haiku 5.5. Without a check, 75 of 90 were right. With hiveloom's check, 88 of 90. With rules in code and the check, 90 of 90.](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/06-every-run.png)
 
-Hallucination is the more robust signal, because the effect sizes are large
-relative to the sample. Every output is checked verbatim against a re-fetch of
-the live page:
+**Rules in code make it cheaper.** The model only reads the document. Lookups,
+comparisons and sums become a function:
 
-![Hallucination rate, raw versus harnessed](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/02-hallucination.png)
+![Cost per 1,000 documents, rules in the prompt against rules in code. Long statements: Haiku $8.62 to $3.39, Sonnet $73.08 to $35.63, Opus $144.01 to $71.14. Short invoices: Haiku $0.74 to $0.35, Sonnet $9.91 to $4.69, Opus $19.04 to $9.42.](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/07-cost-by-model.png)
 
-![Cost per successful extraction](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/03-cost-per-success.png)
+- **On short documents** every model was already right. There the gain was only
+  cost and time, both down by about half.
+- **Both ideas work without hiveloom.** A loop we wrote ourselves, with the same
+  check, scored the same and was slightly faster. hiveloom gives you that loop,
+  plus budgets, a journal and tested changes, without writing it.
 
-### 2. Does it still earn its place on frontier models? (article-digest)
+### Earlier models
 
-[article-digest](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/article-digest/RESULTS.md) runs an output-heavy task —
-a 120-200 word original summary plus five verbatim quotes and a verbatim
-outline — on Claude Opus 5 and Sonnet 5. Both arms go through hiveloom with the
-same prompt, tool, guardrails, and loop policy; the raw arms only drop the
-validators and `loop.require_verification`, so the measured delta is
-**validators plus retry-with-feedback, and nothing else**.
+Claude Haiku 4.5, Sonnet 5, Opus 5 and local models. The task: turn a live web
+page into a strict record.
 
-| Arm | Success | Hallucinated quotes | Cost per success |
-|---|---:|---:|---:|
-| Opus 5 + hiveloom | **100%** | 0% | $0.0383 |
-| Opus 5, raw | 80% | 0% | $0.0320 |
-| Sonnet 5 + hiveloom | **100%** | 0% | $0.0142 |
-| Sonnet 5, raw | 80% | 0% | $0.0141 |
+![Task success, raw and with hiveloom. Haiku 4.5: 3% to 65%. Qwen3 4B: 58% to 69%. Qwen3.6 35B: 75% to 84%. Gemma4 12B: 92% to 90%. Sonnet 5 raw: 100%.](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/01-task-success.png)
 
-Neither model fabricated anything. What the raw arms lost was the *contract*:
-one run emitted invalid JSON, another a quote outside the required length. The
-harness is not buying accuracy from a frontier model — it is buying the tail
-of contract compliance, at roughly unchanged cost per success.
+| Question | What we found |
+|---|---|
+| [Can a harness rescue a weak model?](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/article-extractor/RESULTS.md) | Haiku 4.5 went from 3% to 65% and cost 12× less per success. Three local models did not change significantly. Sonnet 5 alone beat them all, at 100%. |
+| [Does it help a frontier model?](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/article-digest/RESULTS.md) | Opus 5 and Sonnet 5 each went from 4 of 5 right to 5 of 5, at about the same cost per success. Too few runs to call it a rate. |
+| [Are wrong answers visible?](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/page-audit/RESULTS.md) | Alone, Opus 5 returned 5 wrong audits of 6 and Sonnet 5 returned 3 of 6, with no sign of it. In a harness, none. |
 
-### 3. What do frontier models still get wrong? (page-audit)
-
-[page-audit](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/page-audit/RESULTS.md) targets what remains: exhaustiveness
-past a truncated tool view, aggregation, and date arithmetic. The fetch tool
-clips its digest, and half the pages have more headings than the digest shows,
-so no complete answer is reachable from the tool alone. The metric that matters
-is not success but whether a wrong answer arrives **labelled**.
-
-| Arm | Silently wrong | Flagged (`verify_failed`) |
-|---|---:|---:|
-| Opus 5 + hiveloom | **0/6** | 1/6 |
-| Opus 5, raw | 5/6 | 0/6 |
-| Sonnet 5 + hiveloom | **0/6** | 1/6 |
-| Sonnet 5, raw | 3/6 | 0/6 |
-
-Raw arms confidently returned truncated heading lists and off-by-one day
-counts. The harnessed arms either recovered on retry or exited `verify_failed`
-— they never returned a wrong audit as a success. That is the property a
-downstream automation can actually build on.
-
-Prompt caching (on by default for the `claude` provider) compounds this: in a
-live measurement on a 7k-token harness prompt (Haiku 4.5, two-turn run), the
-first run wrote the prefix to cache and every later run inside the cache TTL
-read it back at a tenth of the input price — **$0.0019 per warm run vs $0.0100
-cold, an 81% reduction**. A harness runs the same prompt shape every time,
-which is exactly the workload prompt caching rewards.
-
-![Prompt caching, cold versus warm run cost](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/04-prompt-caching.png)
-
-That is the point of versioned evals: harness value is measured per task and
-model, not assumed — it can be a rescue, a compliance floor, or nothing at all.
-Sample sizes, scoring code, and caveats are in
-[`evals/README.md`](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/README.md).
+So measure it on your own task: a harness can be a rescue, a safety net, a
+saving, or nothing at all.
 
 ## Install
 
@@ -261,7 +294,7 @@ hiveloom assess ./summarizer --json
 This schema checks the output's shape, not the summary's factual accuracy.
 Add checks for the properties your task needs. For enforced tool phases, ranked
 metrics, and measured evolution against an actual eval, follow
-[`ranked-retrieval`](harnesses/ranked-retrieval). It includes `eval.yaml` and a
+[`ranked-retrieval`](https://github.com/FrancescoMrn/hiveloom/tree/main/harnesses/ranked-retrieval). It includes `eval.yaml` and a
 research charter; the summarizer above does not yet have either.
 
 To choose another lab, inspect `hiveloom models --json` and set the provider
@@ -277,48 +310,23 @@ hiveloom generate "Summarize a text file into JSON." -o ./summarizer --json
 
 ## The workbench
 
-Prefer not to type any of that? The workbench is a chat-first UI for building,
-running, debugging, and improving harnesses without first learning the CLI or
-the spec language — and it is the best way to *read* what a harness actually
-did.
+A local web app for the same work: talk to a copilot on the left, see the exact state
+of your harness on the right.
 
 ```bash
-npx hiveloom-workbench      # workbench http://127.0.0.1:8770
+npx hiveloom-workbench      # http://127.0.0.1:8770
 ```
 
-![The hiveloom workbench: the copilot conversation on the left, the selected harness's workspace on the right](docs/assets/workbench-chat.png)
+![The hiveloom workbench: the copilot conversation on the left, the selected harness's workspace on the right](https://raw.githubusercontent.com/FrancescoMrn/hiveloom/main/docs/assets/workbench-chat.png)
 
-[Open the complete workbench tour](docs/workbench.md).
+- **Read a run**: every step, and the exact request sent at any point.
+- **Steer it live**: stop it, send a message, change its model.
+- **Fork a failure**: start again from the turn that went wrong, and compare.
+- **Improve it**: see each proposed change as a diff. Only you apply it, unless you
+  turn autopilot on.
+- **Call it**: copy the two commands your backend needs.
 
-You talk to a bundled copilot that holds constrained tools for creating,
-validating, dry-running, executing, diagnosing, measuring, and proposing
-improvements to a *target* harness. But chat is never the only route to a fact:
-selecting a harness opens its workspace beside the conversation, with the exact
-framework state in seven tabs — **Use** (its generated interface), **Overview**,
-**Runs**, **Trace**, **Versions**, **Spec**, and **Improve**.
-
-- **Read a run properly.** The Trace tab shows the whole journal: filters,
-  integrity result, event payloads, the folded context at any model call, timing,
-  and fork controls. This is the shape a terminal is worst at.
-- **Steer a live run.** Stop it, queue and *edit* steering messages before the
-  loop drains them, switch its playbook, or hot-swap its model — all at the next
-  turn boundary, through the same `RunControl` the SDK exposes.
-- **Fork a failure and compare.** Re-enter a failed run at the turn it went
-  wrong, change one thing, resume, then put the two versions side by side with
-  their deltas and changed failure signatures.
-- **Hand it to someone.** `create_interface` writes a dependency-free page into
-  `<harness>/interfaces/default/index.html` and previews it in a sandbox, so a
-  harness stops being a CLI invocation.
-
-Applying an improvement is always a distinct human action, and the frozen safety
-fields stay frozen: the UI goes through the same `construct` API as everything
-else. It ships separately on purpose — `hiveloom` is what runs a harness in
-production and stays small for it, so nobody deploying one carries a UI they
-will never open. One `npx` command fetches the interface, its Python API, and
-the launcher that wires them together; it runs against whatever interpreter
-already has hiveloom.
-
-Full tour: [docs/workbench.md](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/workbench.md).
+[Take the tour](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/workbench.md).
 
 ## Demo harnesses
 
@@ -331,12 +339,14 @@ by capability.
 |---|---|
 | [`ticket-triage`](https://github.com/FrancescoMrn/hiveloom/tree/main/harnesses/ticket-triage) | triages a 26-ticket support queue read from an MCP ticket system (FastMCP over stdio, tools joining the loop as `mcp__tickets__*`), reads fanned out in parallel, the report checked against the system of record — every open ticket once, no invented ids |
 | [`ranked-retrieval`](https://github.com/FrancescoMrn/hiveloom/tree/main/harnesses/ranked-retrieval) | answers engineering questions from a knowledge base in the words people actually use: structured tool phases, a deterministic search-and-verify tool and grounded IDs, measured by a local eval (recall, nDCG, hallucination rate) and improved by a research program |
-| [`log-forensics`](https://github.com/FrancescoMrn/hiveloom/tree/main/harnesses/log-forensics) | investigates a 77 KB production log through OS confinement around an allowlisted shell, the oversized result spilled and read back by handle, with `recall_runs` scoped to one harness version |
+| [`log-forensics`](https://github.com/FrancescoMrn/hiveloom/tree/main/harnesses/log-forensics) | investigates a 77 KB production log through OS confinement around an allowlisted shell, the oversized result spilled and read back by handle, the three facts checked against the log itself, with `recall_runs` scoped to one harness version |
 
 `devtools/ui/dev.sh --showcase` seeds copies of all three in the workbench with
 real history — runs, a resumed fork, an eval, a measured evolution and a
 research program — and further worked examples, most of them offline, live
 with the test suite in [`tests/fixtures/harnesses/`](https://github.com/FrancescoMrn/hiveloom/tree/main/tests/fixtures/harnesses).
+
+`hiveloom serve harnesses` answers for all three over HTTP, as one backend.
 
 Each was built through the same `init`/`add`/`set` CLI path a user gets —
 nothing hand-writes `harness.yaml` — and is committed as a plain folder: clone
@@ -363,59 +373,24 @@ gated `evolve` flow.
 
 ## The run journal
 
-Every run writes an append-only JSONL journal that is progressive,
-self-describing, and tamper-evident. The conversation is recorded **once**,
-message by message, so a `model_call` references the folded context instead of
-re-snapshotting it — on a 12-call run that cut the trace from 676 KiB to 184 KiB.
-Each line commits to the sha256 of the line before it, and `run_started` carries
-the spec plus a `path -> sha256` manifest of every behavioural file, so the
-harness that ran is *in* the record.
+Every run writes one file you can check, read back, and start again from. It holds
+the conversation, every decision, and the exact harness that ran.
 
 ```bash
-hiveloom trace <run_id> --verify         # intact: 61 events, chain unbroken
-hiveloom trace <run_id> --materialize 42 # the exact request sent at seq 42
+hiveloom trace <run_id> --verify                    # was the record changed?
+hiveloom trace <run_id> --materialize 42            # the exact request sent at event 42
 ```
 
-A broken chain names the line it broke at; a pre-1.0 trace is reported as
-`unchained` rather than broken, because "we cannot tell" is a different answer
-from "it was tampered with". [Full reference](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/journal.md).
-
-## Forking a run
-
-A fork re-enters a finished run at one of its model calls and replays the
-identical prefix against a changed harness — the same failure from the turn
-where it went wrong, rather than a fresh run that may not reproduce it.
+**Fork a failure** to debug it from the turn that went wrong, with one thing changed:
 
 ```bash
-hiveloom fork <run_id> --list                       # the model calls you may re-enter
+hiveloom fork <run_id> --list                       # the points you can start from
 hiveloom fork <run_id> --at <seq> --name probe      # -> <harness>/.hiveloom/forks/probe
 hiveloom run <harness>/.hiveloom/forks/probe --resume
-hiveloom lineage <run_id>                           # parent and forks, on their shared prefix
 ```
 
-Forks live **inside the harness they came from**, under `.hiveloom/forks/`. A
-fork is an experiment *on* a harness rather than a harness of its own, so
-archiving the harness takes its experiments with it, a directory of harnesses
-stays a directory of harnesses, and the parent's file tools — rooted at the
-harness folder, which they do not descend into `.hiveloom` from — cannot reach
-the experiment. Forking a fork puts the new one beside it under the same
-original harness rather than nesting deeper; `fork.yaml` is what records who
-came from whom. The workbench shows forks nested under the harness that
-contains them.
-
-`--model` makes the commonest edit at fork time in one step — replay this exact
-prefix on a different model, so both arms keep their own fitness bucket:
-
-```bash
-hiveloom fork <run_id> --name on-sonnet --model claude-sonnet-5
-```
-
-A run's model can also move *mid-flight* — declaratively, because a playbook may
-declare its own `model:` (profile cheaply, decide expensively, in one
-conversation), or imperatively through `RunControl.switch_model`. Both fields are
-frozen from evolution, and a run whose model moved is held out of its version's
-fitness bucket and reported separately: it did not execute the harness as
-declared.
+Add `--model claude-sonnet-5` to a fork to try another model on the same
+conversation. [More on journals, forks and model swaps](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/journal.md).
 
 ## Core interfaces
 
@@ -478,38 +453,16 @@ hiveloom extensions --json
 hiveloom mcp list-tools --dir ./my-harness --json
 hiveloom package ./my-harness --docker --json
 hiveloom serve ./my-harness
-hiveloom mcp serve ./my-harness ./other-harness
+
+# Ask a project in plain words, and see what none of its harnesses could do
+hiveloom ask "What do we still owe Acme for May?" -d ./hiveloom --json
+hiveloom requests -d ./hiveloom --json
 ```
 
 `run --dry-run` makes no model call, but declared MCP servers are contacted
-because their tools are discovered eagerly. `serve` provides `/healthz` and
-`/runs`; the separately documented `control-plane` is a scoped,
-bearer-authorized, non-production operational API.
-
-`mcp serve` is the agent-facing front door: it exposes each harness as an MCP
-tool (`run_<name>`) plus a `list_harnesses` tool that carries each harness's
-measured success rate and cost, so any MCP-capable agent can pick a harness on
-evidence and delegate a task to it — getting back a structured,
-validator-checked result instead of improvising the task itself. Input is
-always treated as literal text, and untrusted directories fail at startup
-(approve them with `hiveloom trust`; startup errors go to stderr, never to the
-protocol channel). Register harnesses once with `hiveloom registry add <dir>`
-and serve them all with `--registered`; add `--http` (with `HIVELOOM_API_KEY`)
-to serve over streamable HTTP instead of stdio. `--concurrency N` bounds
-parallel runs; `--max-depth N` (default 3) bounds delegation chains. A run that
-could not start at all comes back as `status: "error"` with the reason — data,
-not a protocol failure.
-
-The calling agent can be another harness: give it an `mcp_servers` entry
-pointing at a peer's `hiveloom mcp serve` and its `run_<name>` tools join the
-loop. Forward the credential explicitly
-(`env_from_host_env: {ANTHROPIC_API_KEY: ANTHROPIC_API_KEY}` for stdio,
-`header_env: {X-API-Key: HIVELOOM_API_KEY}` for HTTP — a stdio child is spawned
-with a minimal environment, and only `HIVELOOM_HOME`/`HIVELOOM_DB` are passed
-through so the peer shares this machine's Hive), and set `timeout_seconds` to
-cover the peer's whole run. The peer's run is recorded as a child of the
-caller's, and a chain that grows too deep or loops back is refused. See
-[docs/spec.md](docs/spec.md#harness--harness).
+because their tools are discovered eagerly. `serve` is the
+[HTTP API](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/http-api.md)
+your backend calls: runs, conversations, files, reference data, and corrections.
 
 ### Python SDK
 
@@ -546,44 +499,45 @@ Inject a `ModelProvider` into `run_harness` or a `StrongModel` into
 `generate_harness` for custom embedding and deterministic tests. For
 language-neutral integration, use `run --stream` (JSONL) or `serve` (HTTP).
 
-## Safety invariants
+## Safety, enforced in code
 
-- Evolution cannot change `id`, `guardrails`, `model`, `logging.redact`,
-  `extensions`, `hooks`, `mcp_servers`, `confinement`, `egress`,
-  `evolution.auto_propose`, `evolution.reflect`, `evolution.trace_excerpts`, `evolution.objectives`,
-  or the `memory` budgets. Opt-in excerpts are
-  re-redacted and bounded
-  before they reach the proposing model.
-- The cost guardrail defaults on at `$1.00`.
-- The shell tool is disabled unless explicitly configured and remains
-  allowlist-only.
-- Redaction runs before trace persistence.
-- Provider egress screens the final request after request hooks.
-- Foreign harness code is trust-gated before loading.
-- A delegated peer run is depth- and cycle-bounded, capped at a share of the
-  parent's remaining budget, and counted into the parent's cost.
+- Evolution can never change the guardrails, the model, the redaction rules, or
+  [the rest of the safety layer](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/task-confinement.md#what-evolution-can-never-change).
+- Every harness has a cost limit, `$1.00` a run unless you set another.
+- The shell tool is off until you list the commands it may run.
+- Secrets are removed before a journal is written and before a request is sent.
+- Code in a harness from elsewhere does not load until you trust it.
 
 ## Documentation
 
-- [Task confinement: the product boundary](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/task-confinement.md)
-- [Agent entry point](https://github.com/FrancescoMrn/hiveloom/blob/main/AGENTS.md) and [lifecycle skills](https://github.com/FrancescoMrn/hiveloom/blob/main/skills/README.md)
-- [Evaluations](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/README.md)
-- [Local eval SDK and spec](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/evaluating.md)
-- [Harness spec](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/spec.md)
-- [Architecture](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/architecture.md)
-- [The workbench](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/workbench.md)
-- [Evolving autonomously (research programs)](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/research.md)
-- [Journal, forks, and model swaps](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/journal.md)
-- [Delegation between harnesses](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/delegation.md)
-- [Models and providers](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/models.md)
-- [Extensions](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/extending.md)
-- [Deployment and evolution](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/deploying-and-evolving.md)
-- [Control plane](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/control-plane.md)
-- [Link/sync protocol](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/sync-protocol.md)
-- [Contributing and QA](https://github.com/FrancescoMrn/hiveloom/blob/main/CONTRIBUTING.md)
-- [Code of conduct](https://github.com/FrancescoMrn/hiveloom/blob/main/CODE_OF_CONDUCT.md)
-- [Security policy](https://github.com/FrancescoMrn/hiveloom/blob/main/SECURITY.md)
+**Use it**
 
-Agent guidance ships in the wheel: `hiveloom guide --list`.
+- [Use cases](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/use-cases.md): three worked examples, with commands
+- [The workbench](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/workbench.md): build and debug in a browser
+- [Improving a harness](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/improving.md): find what fails, change it, prove it helped
+- [Deploying a harness](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/deploying.md): Docker, HTTP, and keeping it improving
+- [Benchmarks](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/benchmarks.md): what we measured, in charts
+
+**Look it up**
+
+- [Harness spec](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/spec.md) · [HTTP API](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/http-api.md) · [Models](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/models.md) · [Evals](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/evaluating.md) · [Journal](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/journal.md) · [Task confinement](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/task-confinement.md)
+- [Every page](https://github.com/FrancescoMrn/hiveloom/blob/main/docs/README.md), including research programs, extensions and the architecture
+
+**For agents**
+
+- Start at [AGENTS.md](https://github.com/FrancescoMrn/hiveloom/blob/main/AGENTS.md); the [skills](https://github.com/FrancescoMrn/hiveloom/blob/main/skills/README.md) cover each stage.
+- The same pages ship in the package, and every heading can be opened on its own:
+
+```bash
+hiveloom guide --list                      # topics
+hiveloom guide improving --toc             # sections of one topic
+hiveloom guide 'improving#autopilot'       # one section
+```
+
+**Project**
+
+- [Contributing and QA](https://github.com/FrancescoMrn/hiveloom/blob/main/.github/CONTRIBUTING.md)
+- [Code of conduct](https://github.com/FrancescoMrn/hiveloom/blob/main/.github/CODE_OF_CONDUCT.md)
+- [Security policy](https://github.com/FrancescoMrn/hiveloom/blob/main/.github/SECURITY.md)
 
 Apache-2.0 licensed.
