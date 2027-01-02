@@ -5,7 +5,186 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - unreleased
+
+The backend release: a harness is an HTTP API your application calls, a project
+holds several of them, and a harness can improve itself inside a budget.
+
+This is a major version because commands, settings and Python modules that
+overlapped with the HTTP API are gone. Upgrading from 1.4: read [Removed](#removed)
+first. A `harness.yaml` written for 1.4 still loads. Workbench 0.2.0 does not start
+with this version: use `npx hiveloom-workbench@latest`.
+
+### Added
+
+- **`hiveloom bootstrap`** starts a self-improving harness from one sentence and a
+  few example inputs (`hiveloom generate --self-improving` does the same).
+- **Autopilot** (`evolution.autopilot`, off unless you bootstrap or enable it). It
+  collects cases from real runs and outcomes, tests changes on them, confirms them
+  on cases it never read, and restores the previous version when live results fall.
+  It stops at `max_usd_per_cycle` and `max_total_usd`. `hiveloom autopilot
+  status|run|pause|resume|rollback` controls it; `mode: manual` keeps every change
+  waiting for your review. See [Improving a harness](docs/improving.md#autopilot).
+- **Confined tools.** `hiveloom add tool --code … --confined` runs a Python tool in a
+  separate process with no network, a clean environment and no access to
+  `.hiveloom/`.
+- `hiveloom guide <topic> --toc` lists the sections of a document, and `--section`
+  (or `<topic>#<anchor>`) prints one.
+- **`hiveloom serve` is now the backend API of a harness.** Under
+  `/v1/harnesses/{slug}/` (and `/v1/` for a single harness): typed runs,
+  sessions with their history and files, `sync`, `stream` (NDJSON or
+  server-sent events) and `async` modes, steering or queueing a message while a
+  session is busy, signed callbacks with retries, file uploads, data
+  collections a confined tool can query and a caller can page through, outcomes, idempotency keys, and an
+  OpenAPI document per harness. Reference: `hiveloom guide http-api`.
+- **Projects.** A `hiveloom/` folder with `project.yaml` holds several harnesses
+  that are served, packaged and deployed together. `init`, `bootstrap` and
+  `generate` create it for a path written as `hiveloom/harnesses/<slug>`;
+  `hiveloom init <folder> --project <name>` creates an empty one.
+  `hiveloom package <project> --docker --serve` builds one image for all of it,
+  and `hiveloom ui <folder>` opens the workbench on it.
+- **One address for a project.** `POST /v1/messages` on a server with several harnesses
+  picks the harness from what each one says it does. A harness can hand a task back as
+  not its own or too big, and it goes to another one. `GET /v1/requests?status=unrouted`
+  lists what no harness could do. `router.model` in `project.yaml` sets the model that
+  picks. See [The project address](docs/http-api.md#the-project-address).
+- **Plain words work for a harness with an `input_schema`.** A short model call reads
+  the fields from the message, code checks them, and the run goes on as with typed
+  input. When a needed field is missing, the answer is one question and `missing` names
+  the field. See [Words become fields](docs/http-api.md#words-become-fields).
+- **`description` in `project.yaml`** says what a project is for. A request that is for
+  something else ends as `out_of_scope` instead of filling the list of missing harnesses.
+- **Files and data for a whole project**: `/v1/files` and `/v1/data`. Every harness can
+  read them, and `POST /v1/messages` takes their `file_ids`.
+- **Files can stay in your own AWS S3 bucket.** Connect a folder under `buckets` in
+  `project.yaml` and name a file as `bucket://<name>/<path>` in `file_ids`. It is copied
+  for that run only. The server signs in with the AWS role or workload identity of its
+  machine, so no key is needed, and no link to the file is made. Needs `pip install 'hiveloom[s3]'`. See
+  [Files that stay in your bucket](docs/http-api.md#files-that-stay-in-your-bucket).
+- **`hiveloom ask "<words>"`** asks a project without a server, with `--file` and
+  `--session`, and **`hiveloom requests`** lists what no harness could do.
+- **A harness with an `output_schema` can also answer in plain words.** A message
+  gets a checked `result` or a `reply`, and `kind` says which. Runs, the CLI and evals
+  still accept a checked result only; `expect: "any"` (`--expect any`) opens them, and
+  `expect: "result"` makes a message strict. Replies count in no success rate.
+- **`corrected_output` on outcomes**, over HTTP and as `hiveloom outcome
+  --corrected-output`. In an autopilot harness the correction becomes a graded
+  case, so later versions are measured against it.
+- **`input_schema`** in `harness.yaml`: `run` and `serve` refuse input that does
+  not match before any model call. Existing harnesses keep their version hash.
+- **`hiveloom cloud login` and `deploy`, and `cloud link --project`** with `push`,
+  `pull` and `sync` for a whole project. All of it is optional and has no default
+  server: hiveloom runs on its own, and a token only goes to an address you give. A harness that changed on both sides is reported, never overwritten
+  without `--force`.
+- `usage` (total tokens) in every run result.
+- [Benchmarks](docs/benchmarks.md): what we measured on current and earlier
+  models, in charts. A new suite, `evals/accounts-payable`, measures what a check
+  and rules in code add on Claude Haiku 5.5, Sonnet 5.6 and Opus 5.6.
+- Claude Opus 5.6, Sonnet 5.6, Haiku 5.5, Fable 5.2 and Mythos 5.2 are in the
+  builtin catalog, with their prices. The defaults have not changed.
+- **The workbench shows autopilot, its test cases, and served conversations.**
+  Improve sets the promotion mode, starts, pauses or rolls back autopilot, and
+  lists the open cases (sealed ones are only counted). Use lists the conversations
+  a backend holds through `hiveloom serve`. This is `hiveloom-workbench` 0.3.0, which
+  needs hiveloom 2.0.0 or later.
+
+### Security
+
+- **Evolution can no longer remove or loosen a playbook's own `validators`.** Where
+  `playbooks` was mutable, as in a bootstrapped harness, a proposal could rewrite the
+  list without them, and autopilot could apply it. List `verify.validators` under
+  `evolution.mutable` if your checks are meant to evolve.
+
+### Changed
+
+- **The documentation is shorter, with one page per subject** and an index in
+  [docs/README.md](docs/README.md). [Improving a harness](docs/improving.md)
+  replaces the pages on signal-driven evolution and autopilot,
+  [Deploying a harness](docs/deploying.md) replaces deploying and evolving, and
+  everything about limits is in [Task confinement](docs/task-confinement.md).
+  `hiveloom guide signal` opens the new page.
+- **The three demos run as one backend**: `hiveloom serve harnesses`. `log-forensics`
+  now checks its three facts against the log. Before, it checked only the shape of the
+  answer, so a wrong error count could end as `success`.
+- `hiveloom serve` runs up to four requests at once by default, with one-shot
+  runs of the same harness still one at a time. It was one in total.
+  `--concurrency 1` restores that.
+- The workbench's start page offers example tasks that fill the composer, and
+  suggests only what fits the harness or run you selected. The composer names the
+  harness, the Git branch and the run a message is about, and switches harness
+  from there.
+- **The Python package is grouped by subject.** The modules that sat loose at the
+  top of `hiveloom` now live in the folder that owns them, `runtime` holds
+  `loop`, `context`, `guardrails` and `safety`, `evolve` holds `research` and
+  `autopilot`, and `harness` holds `generate` and `bootstrap`. The CLI is one
+  module per command group. Every old module path still imports the same module
+  (`hiveloom.construct` is `hiveloom.harness.construct`). Private helpers of `hiveloom.cli`,
+  `hiveloom.cloud` and `hiveloom.evals` moved with their code and are no longer
+  attributes of those names.
+- A served harness that no longer loads answers `500 harness_error`, not `422`: the caller sent nothing wrong.
+- Without `HIVELOOM_API_KEY`, `serve` refuses requests that come from a web page.
+- An image built with `--docker --serve` keeps its state in `/state`, and
+  installs the dependencies in the harness's `pyproject.toml`.
+
+### Fixed
+
+- **A validator that returns the pair `(False, "why")` fails the run.** It counted
+  as passed, because a tuple with something in it is true. If one of your
+  validators returns a pair, runs that used to report success can now be retried
+  with its feedback, or fail.
+- A confined tool can open a SQLite database on macOS. The sandbox hid the
+  folders above the working directory, which SQLite has to see.
+- A confined tool works when the harness folder is under a temporary directory
+  and the run has its own working directory.
+- `hiveloom serve --json` prints its startup line at once when the output is a
+  pipe.
+- A harness that sets `model.temperature`, `top_p` or `top_k` works again with
+  version 2 of the `anthropic` package, on the Claude models that accept them.
+  Every call failed with a 400.
+- On Claude Haiku 5.5, which refuses `model.temperature`, the setting is left
+  out instead of failing the run.
+- A run on Sonnet 5.6, Opus 5.6 or Fable 5.2 no longer fails when hiveloom changes the
+  conversation after the model has reasoned, for example by compacting it.
+- Cache reads on Opus and Sonnet 5.5 and 5.6, and on Fable and Mythos 5.1, are
+  priced at their real rate. They were counted at two to four times the cost, so
+  `max_cost_usd` could stop a run early.
+
+### Removed
+
+hiveloom now has one way in for an application: the HTTP API of `hiveloom
+serve`. Each entry says what to use instead.
+
+- **`hiveloom mcp serve` and `hiveloom registry`.** A harness is no longer
+  exposed as an MCP tool. Run `hiveloom serve <dir>` and call `POST /v1/runs`.
+  Harnesses still *use* MCP servers: `mcp_servers`, `hiveloom add mcp-server`
+  and `hiveloom mcp list-tools` are unchanged.
+- **`hiveloom control-plane` and `hiveloom keys`.** Use `hiveloom serve` with
+  `HIVELOOM_API_KEY` for runs, and the CLI for everything that edits or evolves
+  a harness. `~/.hiveloom/authorized_keys.json` is no longer read; you can
+  delete it.
+- **Delegation between harnesses (`delegation`).** Call the second harness from
+  your backend, or declare its work as a tool. A `harness.yaml` that still has
+  the block, or names `delegation` under `evolution.mutable` or
+  `evolution.frozen`, keeps loading: the leftovers are ignored, `validate` and
+  `run --dry-run` warn when the block was enabled, and `hiveloom migrate`
+  removes them. The harness keeps its version hash, so its run history stays
+  with it. Two cases change the hash: a block that was not the default, and
+  `migrate` on a custom `mutable` or `frozen` list that named `delegation`.
+  Journals and Hive databases written by 1.2 to 1.4 still read, and `hiveloom
+  lineage` still lists old delegated runs. Run results no longer carry
+  `delegations`, `referrals` and `delegated_cost_usd`.
+- **The generated Mini-App page** (`hiveloom.serve.miniapp`, and the
+  workbench's `create_interface`). Build the page in your own frontend and let
+  your backend call the API. Pages already written under
+  `<harness>/interfaces/` are left alone. In the workbench, **Use** is now a
+  form that runs the harness and shows the commands a backend would use.
+- `starlette`, `uvicorn`, `pyjwt` and `cryptography` are no longer direct
+  dependencies. The `mcp` package still installs them.
+- From the Python API: `hiveloom.delegation`, `hiveloom.registry`,
+  `hiveloom.serve.app`, `.auth`, `.keys`, `.runslots`, `.mcp` and `.miniapp`,
+  `DelegationConfig`, `construct.matching_roots`, `MaxCostGuardrail.limit`, and
+  the `AuthenticationError`, `AuthorizationError` and `NotFoundError`
+  exceptions.
 
 ## [1.4.0] - 2026-12-06
 
@@ -508,7 +687,7 @@ within declared budgets.
   them, and submits the plurality answer. Attempts share `loop.max_turns`, tool
   state and the cost guardrail. Its open limitations (journal replay of the
   rewind, answer equivalence, verification ownership) are listed in
-  `docs/evolution-migration.md`.
+  `docs/spec.md`.
 
 ### Changed
 
