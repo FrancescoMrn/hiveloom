@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hiveloom.context.manager import ContextManager
+from fixture_paths import HARNESSES
+
 from hiveloom.logging.trace import TraceWriter, spec_version_hash
 from hiveloom.models.fake import FakeModelProvider
+from hiveloom.runtime.context.manager import ContextManager
 from hiveloom.spec.schema import HarnessSpec
 
 
@@ -276,7 +278,7 @@ def test_truncate_oldest_does_not_orphan_a_tool_result():
 
 
 def test_orphan_repair_keeps_the_answerable_half_of_a_mixed_message():
-    from hiveloom.context.manager import _drop_orphan_tool_results
+    from hiveloom.runtime.context.manager import _drop_orphan_tool_results
 
     messages = [
         {
@@ -300,7 +302,7 @@ def test_orphan_repair_keeps_the_answerable_half_of_a_mixed_message():
 
 
 def test_orphan_repair_drops_a_message_left_with_no_blocks():
-    from hiveloom.context.manager import _drop_orphan_tool_results
+    from hiveloom.runtime.context.manager import _drop_orphan_tool_results
 
     messages = [
         {"role": "user", "content": "task"},
@@ -337,7 +339,7 @@ def _memory_spec(**memory) -> HarnessSpec:
 def test_memory_section_renders_between_the_skills_index_and_tool_guidelines():
     """Section order is the prompt's cache prefix: it must not depend on what
     a given run happens to carry."""
-    from hiveloom.skills import Skill
+    from hiveloom.runtime.skills import Skill
 
     spec = _memory_spec(
         entries=[
@@ -460,11 +462,12 @@ def test_truncate_oldest_keeps_the_newest_exchange():
 def test_compaction_max_tokens_caps_only_the_summary_call(tmp_path: Path):
     import shutil
 
-    from hiveloom import construct, runner
+    from hiveloom.harness import construct
     from hiveloom.models.fake import text_response, tool_response
+    from hiveloom.runtime import runner
 
     harness = tmp_path / "h"
-    source = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+    source = HARNESSES / "example-summarizer"
     shutil.copytree(source, harness)
     (harness / "notes.txt").write_text("The quick brown fox. " * 400)
     construct.set_field(harness, "context.max_input_tokens", "600")

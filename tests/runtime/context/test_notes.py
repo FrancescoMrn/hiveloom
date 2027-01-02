@@ -9,11 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, runner
-from hiveloom import fork as fork_mod
-from hiveloom.context.notes import NotesError, NotesStore, NotesTool
+from hiveloom.harness import construct
 from hiveloom.logging.journal import read_events
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import fork as fork_mod
+from hiveloom.runtime import runner
+from hiveloom.runtime.context.notes import NotesError, NotesStore, NotesTool
 from hiveloom.tools.registry import ToolError
 
 

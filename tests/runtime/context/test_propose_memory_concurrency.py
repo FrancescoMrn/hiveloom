@@ -11,8 +11,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from hiveloom import construct
 from hiveloom.evolve.proposals import list_proposals
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.spec.loader import load_spec
 from hiveloom.tools.builtin import ProposeMemoryTool

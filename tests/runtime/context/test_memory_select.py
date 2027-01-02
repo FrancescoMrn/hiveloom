@@ -8,18 +8,19 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from hiveloom import construct, runner
-from hiveloom.context.manager import ContextManager
-from hiveloom.context.memory_select import (
+from hiveloom.evolve.evolver import MutationProposal, gate
+from hiveloom.evolve.signal import locate_signal
+from hiveloom.harness import construct
+from hiveloom.logging.hive import Hive
+from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.context.manager import ContextManager
+from hiveloom.runtime.context.memory_select import (
     SEARCH_MEMORY_TOOL,
     SearchMemoryTool,
     rank_entries,
     select_entries,
 )
-from hiveloom.evolve.evolver import MutationProposal, gate
-from hiveloom.evolve.signal import locate_signal
-from hiveloom.logging.hive import Hive
-from hiveloom.models.fake import FakeModelProvider, text_response
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import HarnessSpec
 from hiveloom.tools.registry import build_registry

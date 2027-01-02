@@ -8,7 +8,7 @@ the ``before_compaction`` event lets hooks cancel a round or supply the summary
 themselves.
 
 Oversized tool results are handled before they get here, by
-:mod:`hiveloom.context.spill`: the loop stores them whole and passes a
+:mod:`hiveloom.runtime.context.spill`: the loop stores them whole and passes a
 retrievable preview. The in-context truncation below is the backstop for what
 spilling does not cover (a blocked call's message, a harness that set
 ``tool_results.max_inline_bytes: 0``) — it keeps the run inside the budget, but
@@ -37,9 +37,26 @@ from hiveloom.models.provider import ModelConfig, ModelProvider
 from hiveloom.spec.schema import HarnessSpec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from hiveloom.events import EventBus
-    from hiveloom.skills import Skill
+    from hiveloom.runtime.events import EventBus
+    from hiveloom.runtime.skills import Skill
     from hiveloom.tools.registry import ToolRegistry
+
+#: Added to the system prompt while the caller takes words as well as a result.
+OPEN_ANSWERS = (
+    "# Two kinds of answer\n"
+    "When the message gives you what this task's result needs, answer with that result "
+    "only, in its required format, with nothing around it. When the message is a question, "
+    "or no correct result can be given, answer in plain words instead and say what is "
+    "missing. Never guess a value to avoid answering in words."
+)
+
+#: The same, for a message that did not start the task (see ``runtime.intake``).
+WORDS_ONLY = (
+    "# This message is not a task\n"
+    "It does not ask for this task's result, so none is made. Answer it in plain words. "
+    "When it does want the task done, say what you need to start."
+)
+
 
 class CompactionMethod:
     """A pluggable way to reclaim context space (a ``compaction`` catalog entry)."""
@@ -232,6 +249,7 @@ class ContextManager:
         self._plan: str | None = None
         self._playbooks: Any = None
         self._notes_index: Callable[[], str | None] | None = None
+        self._answer_note: Callable[[], str | None] | None = None
         self.messages: list[dict[str, Any]] = []
         self._history_count = 0
         # path -> (verb, spill handle), oldest first; a re-touch moves it last.
@@ -277,7 +295,7 @@ class ContextManager:
         memory = self._memory
         if not memory.enabled or memory.selection != "relevant" or not memory.entries:
             return None
-        from hiveloom.context.memory_select import select_entries
+        from hiveloom.runtime.context.memory_select import select_entries
 
         selected, scores = select_entries(memory, task)
         self._memory_section = memory.render(selected)
@@ -339,7 +357,7 @@ class ContextManager:
         self._plan = plan
 
     def set_playbooks(self, manager: Any) -> None:
-        """Attach the :class:`~hiveloom.playbooks.PlaybookManager` for this run.
+        """Attach the :class:`~hiveloom.runtime.playbooks.PlaybookManager` for this run.
 
         Held rather than snapshotted so the system prompt reflects the current
         mode on every assembly — a switch has to change what the model is
@@ -347,8 +365,12 @@ class ContextManager:
         """
         self._playbooks = manager
 
+    def set_answer_note(self, note: Callable[[], str | None]) -> None:
+        """Attach what the model is told about answering in words, if anything."""
+        self._answer_note = note
+
     def set_notes_index(self, index: Callable[[], str | None]) -> None:
-        """Attach the run's note index (see :mod:`hiveloom.context.notes`).
+        """Attach the run's note index (see :mod:`hiveloom.runtime.context.notes`).
 
         A callable rather than a rendered string: notes are written during the
         run, so what the model is told it has must be re-read on every
@@ -363,7 +385,7 @@ class ContextManager:
     def system(self) -> str:
         parts = [self._system_prompt]
         if self._playbooks is not None and self._playbooks.names:
-            from hiveloom.playbooks import playbook_index
+            from hiveloom.runtime.playbooks import playbook_index
 
             parts.append(
                 playbook_index(self._playbooks.all(), self._playbooks.current_name)
@@ -375,7 +397,7 @@ class ContextManager:
         if self._plan:
             parts.append(f"# Plan\n{self._plan}")
         if self._skills:
-            from hiveloom.skills import skill_index
+            from hiveloom.runtime.skills import skill_index
 
             # Point the model at whichever loader this harness actually
             # carries; a spec with load_skill need not ship file_read at all.
@@ -403,6 +425,9 @@ class ContextManager:
             guidelines = self._registry.guidelines()
             if guidelines:
                 parts.append("# Tool guidelines\n" + "\n".join(f"- {g}" for g in guidelines))
+        note = self._answer_note() if self._answer_note is not None else None
+        if note:
+            parts.append(note)
         return "\n\n".join(parts)
 
     def assemble(self) -> tuple[str, list[dict[str, Any]]]:

@@ -11,16 +11,17 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import catalog, construct, runner
 from hiveloom.errors import ProposalQueueError
 from hiveloom.evolve.proposals import (
     apply_proposal_by_id,
     create_memory_proposal,
     list_proposals,
 )
+from hiveloom.harness import catalog, construct
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.journal import read_events
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import MemoryEntry
 from hiveloom.tools.builtin import ProposeMemoryTool
@@ -365,7 +366,7 @@ def test_the_eval_runner_marks_its_cells(tmp_path: Path, monkeypatch):
     """The marker the test above relies on is actually set by `eval_runner`."""
     from types import SimpleNamespace
 
-    from hiveloom import eval_runner
+    from hiveloom.evals import runner as eval_runner
 
     seen: dict = {}
     monkeypatch.setattr(eval_runner, "case_model_input", lambda case, dataset: "task")

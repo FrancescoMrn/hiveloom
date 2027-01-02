@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, runner
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 from hiveloom.tools.builtin import RecallRunsTool
 from hiveloom.tools.registry import ToolError
 

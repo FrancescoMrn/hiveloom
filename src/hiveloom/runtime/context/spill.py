@@ -14,7 +14,7 @@ tools deliberately cannot read the journal.
 
 **A handle is the model's only way in.** Objects live under the configured
 trace directory, which ``file_read``/``file_write`` refuse like the rest of
-``.hiveloom`` (see :func:`hiveloom.package.is_sensitive_path`). Authority is a
+``.hiveloom`` (see :func:`hiveloom.harness.package.is_sensitive_path`). Authority is a
 recorded fact, never inferred from a name: a handle resolves only through a
 per-run map, filled either by minting the object (:meth:`SpillStore.spill`) or
 by an explicit size/hash-bound grant a fork carried over from its parent's
@@ -28,7 +28,7 @@ That is a boundary on the *tools*, not on the filesystem. A harness that also
 grants ``shell`` a file-reading command with arbitrary arguments is granting a
 second path to the same bytes — and to the journal beside them, which holds
 every tool result in full. Two things narrow it:
-:mod:`hiveloom.confine` masks ``.hiveloom`` and the trace directory from every
+:mod:`hiveloom.runtime.safety.confine` masks ``.hiveloom`` and the trace directory from every
 spawned process wherever an OS sandbox exists, and the shell tool refuses
 arguments that name those paths on every platform. A recursive walk that never
 names the directory is stopped by the sandbox; without one, the portable shell
@@ -925,7 +925,7 @@ def _raw_lines(out: list[str], handle: str, *, more: bool, limit: int, partial: 
 
 
 def _op_json_path(store: SpillStore, handle: str, args: dict[str, Any]) -> str:
-    from hiveloom.json_path import extract_json_path
+    from hiveloom.spec.json_path import extract_json_path
 
     path = str(args.get("path") or "")
     if not path:

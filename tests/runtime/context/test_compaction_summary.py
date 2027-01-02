@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from hiveloom.context.manager import ContextManager, _summary_prompt
 from hiveloom.models.fake import FakeModelProvider
+from hiveloom.runtime.context.manager import ContextManager, _summary_prompt
 from hiveloom.spec.schema import HarnessSpec
 
 

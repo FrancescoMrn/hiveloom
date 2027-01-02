@@ -8,12 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, runner
-from hiveloom import fork as fork_mod
-from hiveloom.context import spill
-from hiveloom.context.spill import HANDLE_RE, SpillError, SpillStore
+from hiveloom.harness import construct
 from hiveloom.logging.journal import read_events
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import fork as fork_mod
+from hiveloom.runtime import runner
+from hiveloom.runtime.context import spill
+from hiveloom.runtime.context.spill import HANDLE_RE, SpillError, SpillStore
 from hiveloom.spec.schema import ToolResultsConfig
 
 # A tool whose output is far bigger than the inline budget, with a distinctive
@@ -594,7 +595,7 @@ def test_search_finds_a_match_that_straddles_a_read_window(tmp_path: Path):
     # The object is scanned in windows rather than loaded, so the windows have
     # to overlap: a match sitting exactly on a boundary is the case that a
     # naive chunked scan silently loses.
-    from hiveloom.context import spill as spill_module
+    from hiveloom.runtime.context import spill as spill_module
 
     store = _store(tmp_path)
     chunk = spill_module._SEARCH_CHUNK_BYTES
@@ -829,7 +830,7 @@ def test_transform_refuses_a_catastrophically_backtracking_pattern(tmp_path: Pat
 def test_a_line_without_newlines_is_still_bounded(tmp_path: Path):
     # A stored object need not contain a newline at all; a "line" is split at
     # the bound so a regex never meets an unbounded string.
-    from hiveloom.context import spill as spill_module
+    from hiveloom.runtime.context import spill as spill_module
 
     store, handle = _stored(tmp_path, "z" * (spill_module._LINE_MAX_BYTES + 100))
     out = store.transform(handle, "count", {})

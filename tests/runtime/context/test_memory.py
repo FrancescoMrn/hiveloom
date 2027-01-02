@@ -10,11 +10,12 @@ import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from hiveloom import construct, runner
 from hiveloom.cli import app
-from hiveloom.context.manager import ContextManager
 from hiveloom.errors import ExitCode, SpecError
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.context.manager import ContextManager
 from hiveloom.spec.loader import load_spec
 from hiveloom.spec.schema import HarnessSpec
 

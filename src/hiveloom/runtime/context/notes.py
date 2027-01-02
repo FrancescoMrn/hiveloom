@@ -1,6 +1,6 @@
 """Run-scoped notes: what the model chooses to keep, kept out of context.
 
-Spilling (:mod:`hiveloom.context.spill`) gives a run somewhere to *put* what a
+Spilling (:mod:`hiveloom.runtime.context.spill`) gives a run somewhere to *put* what a
 tool produced. It gives the model nowhere to put what the model itself worked
 out. Everything it concludes lives in the conversation, and the conversation is
 the one thing compaction is allowed to throw away — so a finding from turn 3
@@ -18,7 +18,7 @@ The boundary is the same one spilled results live behind, for the same reasons:
 
 * notes live under the run's own directory beside the spill objects (0600 files
   in a 0700 directory), inside the trace directory that ``file_read``/
-  ``file_write`` refuse and :mod:`hiveloom.confine` masks from spawned
+  ``file_write`` refuse and :mod:`hiveloom.runtime.safety.confine` masks from spawned
   processes;
 * a name is not a capability. Resolution goes through a per-run authorized map
   filled by writing the note here, or by an explicit hash-bound grant that
@@ -48,7 +48,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from hiveloom.context.spill import (
+from hiveloom.errors import HiveloomError
+from hiveloom.runtime.context.spill import (
     DEFAULT_READ_BYTES,
     _as_int,
     _decode,
@@ -56,7 +57,6 @@ from hiveloom.context.spill import (
     _private_dir,
     _write_private,
 )
-from hiveloom.errors import HiveloomError
 from hiveloom.tools.registry import Tool, ToolError
 
 #: The tool's name, and the sub-directory it keeps notes in under the run's
