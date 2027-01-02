@@ -5,8 +5,12 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+.cache/
 .coverage
 htmlcov/
+
+# local agent worktrees
+.claude/worktrees/
 
 # hiveloom local
 .hiveloom/

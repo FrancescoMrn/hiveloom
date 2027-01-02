@@ -53,6 +53,18 @@ Live QA is intentionally separate from CI because it needs credentials, network
 access, mutable web pages, or local model servers. Record the command, model,
 date, and outcome in the change handoff; never commit its credentials or logs.
 
+## Where code lives
+
+[`docs/architecture.md`](../docs/architecture.md#the-pieces) maps the package.
+Three rules keep it readable:
+
+- A new module goes into the subpackage that owns its subject. The top level of
+  `src/hiveloom/` is only for what everything else needs.
+- When a published module moves, add its old path to `src/hiveloom/_compat.py`.
+  Harness folders and extension packs import those names.
+- `tests/<area>/` mirrors the package. A helper that two areas share goes in
+  `tests/support/`; fixture folders come from `fixture_paths`.
+
 ## The workbench UI
 
 ```sh
@@ -62,7 +74,7 @@ devtools/ui/dev.sh      # http://127.0.0.1:5173
 A graphical workbench for the build → run → diagnose → fix loop: harnesses with
 their measured fitness, a chat pane that shows each run's trace and validator
 verdicts, a spec editor backed by the catalog, and run history with full traces.
-See [devtools/ui/README.md](devtools/ui/README.md).
+See [devtools/ui/README.md](../devtools/ui/README.md).
 
 The workbench is published to npm as `hiveloom-workbench`, built from
 `devtools/ui/`. It is never part of the `hiveloom` wheel: the framework is what
@@ -131,14 +143,15 @@ publishing. The weekly dependency audit remains separate from routine PR CI.
 The project uses semantic versioning. There is exactly one place to change it:
 `__version__` in `src/hiveloom/__init__.py`. `pyproject.toml` declares the
 version `dynamic` and hatchling reads it from there, so the distribution can
-never be published under a version the runtime disagrees with. Record notable changes in [CHANGELOG.md](CHANGELOG.md) under an
+never be published under a version the runtime disagrees with. Record notable changes in [CHANGELOG.md](../CHANGELOG.md) under an
 `[Unreleased]` heading as part of the same pull request. Build release
 artifacts with `uv build` and validate a harness package before publishing.
 
-The current [1.4.0 readiness record](docs/release-1.4.0.md) lists validation,
-branch dispositions, and the remaining publication steps. Preparing a release
-branch does not tag or publish it. The operator merges to `develop` and then
-`main`, sets the actual changelog release date, and creates the matching tag.
+Preparing a release branch does not tag or publish it. The operator merges to
+`develop` and then `main`, sets the actual changelog release date, and creates
+the matching tag. Release plans and audits belong in the pull request; `docs/`
+holds only what describes the current version, one page per subject, listed in
+[docs/README.md](../docs/README.md). Remove a plan once it is built.
 
 Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
