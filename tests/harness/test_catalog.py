@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from hiveloom import catalog
+from hiveloom.harness import catalog
 
 
 def test_catalogs_have_expected_kinds():

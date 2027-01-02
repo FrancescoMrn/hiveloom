@@ -10,8 +10,8 @@ import pytest
 import yaml
 
 from hiveloom import __version__ as hiveloom_version
-from hiveloom import construct
 from hiveloom.errors import HiveloomError, SpecError
+from hiveloom.harness import construct
 from hiveloom.spec import loader
 from hiveloom.spec.loader import load_spec, validate_harness
 
@@ -574,7 +574,7 @@ def test_failed_construction_logged_as_error(harness_dir: Path):
 
 def test_add_skill_quotes_a_description_that_is_not_plain_yaml(harness_dir):
     """A description with ": " once broke the scaffolded frontmatter and the command."""
-    from hiveloom.skills import load_skills
+    from hiveloom.runtime.skills import load_skills
 
     description = "House style: title length, key points: 3-5, and 'numbers' verbatim."
     spec = construct.add_skill(harness_dir, "house-style", description)

@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from hiveloom import construct
 from hiveloom.errors import SpecError
-from hiveloom.package import package_harness
+from hiveloom.harness import construct
+from hiveloom.harness.package import package_harness
 
 
 def _harness(tmp_path: Path) -> Path:

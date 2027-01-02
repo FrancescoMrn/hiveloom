@@ -27,9 +27,9 @@ from typing import Any, get_args, get_origin
 import yaml
 from pydantic import BaseModel
 
-from hiveloom import trust
-from hiveloom.catalog import CATALOGS
 from hiveloom.errors import HiveloomError, SpecError
+from hiveloom.harness.catalog import CATALOGS
+from hiveloom.runtime.safety import trust
 from hiveloom.spec.loader import (
     HARNESS_FILENAME,
     atomic_write_text,
@@ -39,7 +39,7 @@ from hiveloom.spec.loader import (
     resolve_hooks,
     spec_from_dict,
 )
-from hiveloom.spec.schema import HarnessSpec
+from hiveloom.spec.schema import HarnessSpec, is_retired_path, without_retired_fields
 
 TRACE_SUBDIR = Path(".hiveloom") / "traces"
 CONSTRUCTION_LOG = "construction.jsonl"
@@ -92,6 +92,9 @@ def _commit(
         # Trust gate first: validation imports hook/extension code.
         trust.ensure_trusted(directory)
         old_hash = _current_version_hash(directory)
+        # Dropped here rather than on load, so the version recorded below is
+        # the one the file written below has when it is read back.
+        raw = without_retired_fields(raw)
         spec = spec_from_dict(raw, source=str(harness_path(directory)), base_dir=directory)
         resolve_hooks(spec, directory)
         atomic_write_text(harness_path(directory), dump_spec(spec))
@@ -160,7 +163,7 @@ def {func}(context):
 
 _EVENT_HOOK_STUB = '''"""Auto-scaffolded hiveloom event hook — fill in the handler.
 
-See hiveloom.events for the payload of each event and what a returned dict
+See hiveloom.runtime.events for the payload of each event and what a returned dict
 may change (block/patch a tool call, patch a result, replace the context,
 cancel or supply a compaction summary). Return None to just observe.
 """
@@ -421,6 +424,8 @@ def _walk_settable(raw: dict[str, Any], path: str) -> tuple[Any, Any]:
     (``str``) when ``parent`` is a dict, or a list index (``int``) when
     ``parent`` is a list; either way ``parent[key] = value`` sets it.
     """
+    if is_retired_path(path):
+        raise SpecError(f"cannot set '{path}': hiveloom no longer supports it")
     parts = path.split(".")
     cursor: Any = raw
     for segment in parts[:-1]:
@@ -635,6 +640,7 @@ def add_tool(
     description: str | None = None,
     *,
     hosts: list[str] | None = None,
+    confined: bool = False,
     **params: Any,
 ) -> HarnessSpec:
     """Add a tool. Exactly one of ``builtin`` / ``code`` must be given.
@@ -643,11 +649,16 @@ def add_tool(
     ``shell``, ``limit`` for ``recall_runs``, …) and are validated against the
     catalog by the commit below. ``hosts`` is the pre-existing spelling of
     ``http_get``'s parameter and is kept for callers that already pass it.
+    ``confined`` marks a ``code`` tool for out-of-process confined execution.
     """
     directory = Path(directory)
     entry, created = _make_ref(
         directory, "tool", builtin, code, description, require_description=True
     )
+    if confined and builtin is not None:
+        raise SpecError("--confined may only be declared for a --code tool")
+    if confined:
+        entry["confined"] = True
     if hosts and builtin != "http_get":
         raise SpecError("hosts may only be declared for the http_get builtin")
     if builtin == "http_get" and hosts:
@@ -658,7 +669,13 @@ def add_tool(
     entry.update(supplied)
     raw = load_raw(directory)
     raw.setdefault("tools", []).append(entry)
-    return _commit(directory, raw, created, "add_tool", {"builtin": builtin, "code": code})
+    return _commit(
+        directory,
+        raw,
+        created,
+        "add_tool",
+        {"builtin": builtin, "code": code, **({"confined": True} if confined else {})},
+    )
 
 
 def add_validator(
@@ -763,7 +780,7 @@ def add_hook(
 
 def add_skill(directory: str | Path, name: str, description: str) -> HarnessSpec:
     """Add a skill: scaffold ``skills/<name>/SKILL.md`` and list it in the spec."""
-    from hiveloom.skills import skill_path
+    from hiveloom.runtime.skills import skill_path
 
     directory = Path(directory)
     created: list[Path] = []
@@ -995,7 +1012,7 @@ def add_mcp_server(
 
     ``timeout_seconds`` covers connect/initialize and each tool call (default
     30s on the schema; ``> 0`` and ``<= 600``, validated there) — raise it for
-    a slower peer harness/tool round trip.
+    a slower tool round trip.
     """
     if (stdio_command is None) == (url is None):
         raise SpecError("add mcp-server requires exactly one of --stdio-command or --url")
@@ -1103,22 +1120,6 @@ def _iter_list_sections(raw: dict[str, Any]) -> Iterator[tuple[str, dict[str, An
             continue
         if isinstance(container.get(keys[-1]), list):
             yield ".".join(keys), container, keys[-1]
-
-
-def matching_roots(raw: dict[str, Any], target: str) -> set[str]:
-    """The spec roots :func:`remove_item` would remove a ``target`` entry from.
-
-    Callers that gate removal on a spec path (the HTTP control plane refuses
-    frozen roots) need to know what a bare name resolves to. Sharing
-    ``_iter_list_sections`` with the removal itself means a new list section is
-    covered the moment it is added to ``_LIST_SECTIONS`` — a caller cannot
-    drift out of step with what removal actually touches.
-    """
-    return {
-        root
-        for root, container, key in _iter_list_sections(raw)
-        if any(_ref_matches(item, target) for item in container[key])
-    }
 
 
 def _remove_from_lists(raw: dict[str, Any], target: str) -> bool:

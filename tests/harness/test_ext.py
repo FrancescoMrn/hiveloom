@@ -9,11 +9,14 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from hiveloom import catalog, construct, ext, runner, trust
+from hiveloom import ext
 from hiveloom.cli import app
 from hiveloom.errors import CatalogError, SpecError
+from hiveloom.harness import catalog, construct
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.models.provider import Usage
+from hiveloom.runtime import runner
+from hiveloom.runtime.safety import trust
 from hiveloom.spec.loader import load_spec, spec_from_dict
 from hiveloom.spec.schema import HarnessSpec, ModelConfig
 from hiveloom.tools.registry import Tool, build_registry
@@ -86,7 +89,7 @@ def test_duplicate_registration_rejected():
 
 
 def test_registered_guardrail_and_validator_build(tmp_path: Path):
-    from hiveloom.guardrails.base import Block, Guardrail
+    from hiveloom.runtime.guardrails.base import Block, Guardrail
     from hiveloom.verify.base import VerdictResult, Verifier
 
     class _NoFoo(Guardrail):
@@ -121,7 +124,7 @@ def test_registered_guardrail_and_validator_build(tmp_path: Path):
         guardrails=[{"builtin": "no_foo"}],
         verify={"validators": [{"builtin": "min_len", "n": 3}]},
     )
-    from hiveloom.guardrails.builtin import build_guardrails
+    from hiveloom.runtime.guardrails.builtin import build_guardrails
     from hiveloom.verify.builtin import build_verifiers
 
     guardrails = build_guardrails(spec, build_registry(spec, tmp_path), tmp_path)

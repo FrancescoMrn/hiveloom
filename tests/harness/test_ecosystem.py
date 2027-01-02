@@ -9,12 +9,15 @@ import pytest
 from typer.testing import CliRunner
 
 import hiveloom
-from hiveloom import construct, ext, runner, trust
+from hiveloom import ext
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode, SpecError
-from hiveloom.generate.generator import expand_blueprint, resolve_blueprint
+from hiveloom.harness import construct
+from hiveloom.harness.generate.generator import expand_blueprint, resolve_blueprint
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import FakeModelProvider, text_response
+from hiveloom.runtime import runner
+from hiveloom.runtime.safety import trust
 
 cli_runner = CliRunner()
 
@@ -169,20 +172,20 @@ def test_blueprint_from_extension_registration():
 
 
 def test_unknown_blueprint_is_actionable():
-    from hiveloom.generate.generator import PlanError
+    from hiveloom.harness.generate.generator import PlanError
 
     with pytest.raises(PlanError, match="unknown blueprint"):
         resolve_blueprint("nope", "t")
 
 
 def test_generate_with_blueprint_reaches_meta_prompt(tmp_path: Path):
-    from hiveloom.generate.llm import FakeStrongModel
+    from hiveloom.harness.generate.llm import FakeStrongModel
 
     api = ext.ExtensionAPI(source="test:bp")
     api.register_blueprint("strict", "ALWAYS include a regex_match validator.")
     plan = json.dumps({"name": "g", "task": "t", "steps": []})
     model = FakeStrongModel([plan])
-    from hiveloom.generate.generator import generate
+    from hiveloom.harness.generate.generator import generate
 
     generate("do a thing", tmp_path / "g", model, blueprint="strict")
     assert "ALWAYS include a regex_match validator." in model.prompts[0]["system"]
@@ -199,7 +202,7 @@ def test_lock_records_packs_for_extension_entries(harness_dir: Path):
     )
     construct.add_tool(harness_dir, builtin="acme_fetch")
 
-    from hiveloom.package import package_harness
+    from hiveloom.harness.package import package_harness
 
     result = package_harness(harness_dir)
     assert result["name"] == "test-harness"
@@ -212,7 +215,7 @@ def test_lock_records_packs_for_extension_entries(harness_dir: Path):
 
 
 def test_lock_has_no_packs_key_for_builtin_only(harness_dir: Path):
-    from hiveloom.package import package_harness
+    from hiveloom.harness.package import package_harness
 
     package_harness(harness_dir)
     import yaml
@@ -224,7 +227,7 @@ def test_lock_has_no_packs_key_for_builtin_only(harness_dir: Path):
 def test_run_stream_emits_jsonl(harness_dir: Path, monkeypatch):
     construct.set_field(harness_dir, "loop.require_verification", "false")
     monkeypatch.setattr(
-        "hiveloom.runner._default_provider",
+        "hiveloom.runtime.runner._default_provider",
         lambda base, name: FakeModelProvider([text_response("done")]),
     )
     r = cli_runner.invoke(
