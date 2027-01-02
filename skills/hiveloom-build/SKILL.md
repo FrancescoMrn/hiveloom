@@ -73,8 +73,7 @@ hiveloom add mcp-server --name jira --url https://mcp.acme.example/mcp \
 ```
 
 `--timeout-seconds` (default 30, must be `> 0` and `<= 600`) covers
-connect/initialize and each tool call — raise it for a slower peer
-harness/tool round trip.
+connect/initialize and each tool call — raise it for a slow server.
 
 To dictate a fixed, ordered list of objectives instead of free-form react,
 set `loop.steps` **before** switching `loop.policy` to `sequential_steps`
@@ -137,38 +136,23 @@ Builtin quick reference (list live versions with `hiveloom catalog <kind>`):
   `regex_output_filter --pattern`. The cost guardrail defaults **on**
   (`max_cost_usd: 1.00`) even if omitted.
 
-### Optional: let the harness ask a peer for help
-
-A harness's model is frozen, but *which harness runs the task* need not be.
-`delegation` (off by default) lets a run hand the task to a peer harness in
-this machine's registry that measures better on it, verify the answer with its
-own validators, and charge the peer's cost to its own budget — or, when nothing
-qualifies, return `referrals` naming the harness that fits.
-
-```bash
-hiveloom set delegation.enabled true --dir ./h --json
-hiveloom set delegation.when '["on_start","model_choice"]' --dir ./h --json
-hiveloom set delegation.min_peer_success_rate 0.7 --dir ./h --json
-hiveloom set delegation.min_peer_runs 5 --dir ./h --json
-```
-
-`on_start` and `on_verify_fail` are enforced by the loop; `model_choice` adds a
-deferred `delegate__<peer>` tool per eligible peer plus an active `list_peers`.
-Depth, cycles, and the child's share of the remaining budget are runtime
-decisions, not the model's. Full reference: `hiveloom guide delegation`.
-
 ### Task-specific logic → code hooks
 
 ```bash
 hiveloom add tool --code tools/fetch.py:fetch --description "..." --dir ./h
+hiveloom add tool --code tools/confined/parse.py:parse --confined --description "..." --dir ./h
 hiveloom add validator --code validators/check.py:validate --dir ./h
 hiveloom add hook --on before_tool_call --code hooks/audit.py:audit --dir ./h
 hiveloom add skill pdf-report --description "Build a PDF report." --dir ./h
 ```
 
+`--confined` registers a helper under `tools/confined/*.py` that runs inside an
+OS-isolated subprocess (`network: false`, hidden home, `.hiveloom/` masked) so
+autonomous evolution can safely optimize deterministic parsing and helper code.
+
 `--code` scaffolds a correctly-signed stub for you to fill in. A validator has
 the signature `validate(run_output, run_context) -> {"passed": bool,
-"feedback": str}` and may add a third `verification_context` parameter for
+"feedback": str}` (a `(passed, feedback)` pair or a plain `bool` also works) and may add a third `verification_context` parameter for
 bounded, redacted current-run tool evidence. A tool is a
 `@hiveloom.tools.tool`-decorated function whose
 JSON schema is derived from its type hints. `add skill` scaffolds a
@@ -188,6 +172,69 @@ different permissions, should run in parallel, or must remain separately
 visible for audit or human review. Use structured steps for ordering and tool
 availability; do not hide phase filtering in a provider adapter.
 
+### Rules, lookups and sums → one tool that ends the run
+
+When a task is "read this, then apply rules we already know", let the model do
+only the reading. Give it one code tool that takes the values it read, does the
+lookups, comparisons and sums, and returns the finished record:
+
+```python
+import json
+
+from hiveloom.tools import ToolResult, tool
+
+
+@tool(description="Check one invoice against our records and file it.")
+def file_invoice(number: str, net: float, vat: float, gross: float) -> ToolResult:
+    if not number.strip():
+        return ToolResult(content="invoice number is empty: read it again", is_error=True)
+    adds_up = abs(net + vat - gross) <= 0.02
+    record = {"number": number, "gross": gross, "decision": "approve" if adds_up else "hold"}
+    return ToolResult(content=json.dumps(record), terminate=True)
+```
+
+- `terminate=True` makes the record the run's output, without another model
+  call. Validators still run on it.
+- `is_error=True` sends the message back to the model, which corrects the value
+  and calls again.
+- Keep a validator that compares the record with the source text. Code computes
+  correctly from a value the model copied wrongly.
+- Prompt text for a rule that is now code can go.
+
+What this saved, measured on three models:
+[evals/accounts-payable](https://github.com/FrancescoMrn/hiveloom/blob/main/evals/accounts-payable/RESULTS.md).
+
+### A harness a backend will call
+
+Put it in the application's repository, one folder per harness, so
+`hiveloom serve ./hiveloom` and `hiveloom cloud push` handle all of them:
+
+```bash
+hiveloom init hiveloom/harnesses/invoices --name invoices --task "Turn invoice text into JSON."
+hiveloom set input_schema ./schemas/input.json --dir hiveloom/harnesses/invoices
+```
+
+- `init` creates `hiveloom/project.yaml` when it is missing. The folder name
+  is the slug in the API address (`http-api#projects-and-slugs`).
+- `input_schema` is the path of a JSON Schema inside the harness folder. Write
+  the file first. Input that does not match is refused before any model call:
+  exit `3` from `run` (also with `--dry-run`), `422` from `serve`. It is frozen
+  from evolution.
+- `description` says what the harness does and what it leaves to others. The project's
+  router picks by it (`http-api#the-project-address`).
+- Write a `description` for each field in the `input_schema`, and mark as `required`
+  only what the job cannot do without. A request in plain words is read into these
+  fields, and each required one that is left out costs the caller a question
+  (`http-api#words-become-fields`).
+- `description` in `project.yaml` says what the whole project is for. Ask the user for
+  that sentence; do not invent it (`http-api#what-the-project-is-for`).
+- One harness is one problem, not one format. Do not write "answer only with JSON" for
+  every case into the prompt: a message may be answered in words, and a caller that
+  needs the record asks for it (`http-api#results-and-replies`).
+- Give it an `output_schema` validator too. Corrections the backend sends back
+  are graded on the fields that schema requires
+  (`http-api#outcomes-and-corrections`).
+
 ## Step 3 — finish
 
 ```bash
@@ -198,16 +245,18 @@ hiveloom run ./h --input sample.txt --dry-run      # no model call; MCP discover
 Read the dry-run output: does the system prompt, tool list, and input framing
 look like what the executor needs?
 
-## One-shot alternative
+## One-shot and self-improving alternatives
 
 ```bash
-hiveloom generate "task description" -o ./h            # needs configured-provider credentials
+hiveloom generate "task description" -o ./h            # static one-shot generation
 hiveloom generate "task" -o ./h --blueprint scraper    # apply a house-style blueprint
+hiveloom bootstrap "loose task" -o ./h --json          # self-improving harness + living dataset
 ```
 
-`generate` has a strong model drive the same construct commands with a
-validate/repair loop — same code path, so the result is inspectable and
-editable with the commands above.
+`generate` has a strong model drive the construct commands once. `bootstrap`
+(or `generate --self-improving`) runs the packaged `bootstrap-builder` agent to
+author working confined helpers, seed `working.jsonl` + sealed
+`regression.jsonl`, and enable `evolution.autopilot` (`hiveloom guide 'improving#autopilot'`).
 
 ## Next steps
 

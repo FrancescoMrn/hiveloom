@@ -39,6 +39,11 @@ and no checkout can read them directly: `hiveloom guide --list`, then
 compact variant). `hiveloom guide confinement` explains the product boundary
 and its security limits.
 
+Every heading is addressable, so an agent can be sent to one part of a skill
+instead of the whole file: `hiveloom guide build --toc` lists the sections and
+`hiveloom guide 'build#step-3--finish'` prints one. [AGENTS.md](../AGENTS.md#point-at-one-part-of-a-document)
+lists the sections agents need most.
+
 > Not to be confused with a *harness's own* `skills/` folder
 > (`hiveloom add skill …`), which holds progressive-disclosure instructions for
 > the small executor model *inside* a harness. The skills here are for the

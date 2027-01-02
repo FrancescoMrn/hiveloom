@@ -60,9 +60,9 @@ def hiveloom_extension(hive: ExtensionAPI) -> None:
     def report(event): ...
 ```
 
-Base classes: `hiveloom.tools.registry.Tool`, `hiveloom.guardrails.base.Guardrail`,
-`hiveloom.verify.base.Verifier`, `hiveloom.loop.policies.LoopPolicy`,
-`hiveloom.context.manager.CompactionMethod`.
+Base classes: `hiveloom.tools.registry.Tool`, `hiveloom.runtime.guardrails.base.Guardrail`,
+`hiveloom.verify.base.Verifier`, `hiveloom.runtime.loop.policies.LoopPolicy`,
+`hiveloom.runtime.context.manager.CompactionMethod`.
 
 A pack declares its entry point in `pyproject.toml`:
 

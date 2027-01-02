@@ -18,6 +18,22 @@ hiveloom run ./h --input-text "literal task" --json
 Use the explicit flags in scripts and evals. Legacy `--input` still guesses
 whether its value is a file or literal text for one deprecation cycle.
 
+With an `output_schema`, a run must end in a checked result. `--expect any` also takes
+an answer in plain words; the JSON result's `kind` is then `reply`, and no validator
+judged it. It also lets `--input-text` be plain words for a harness with an
+`input_schema`: they are read into its fields, and `missing` names what they left out.
+
+In a project, let the router pick the harness:
+
+```bash
+hiveloom ask "What do we still owe Acme for May?" -d ./hiveloom --json
+hiveloom ask "The one from Milan" --session ses_… -d ./hiveloom --json   # answer its question
+hiveloom requests -d ./hiveloom --json                                   # what nobody could do
+```
+
+`ask` exits `0` when it was answered and `1` when not: read `status` (`verify_failed`,
+`unrouted`, `out_of_scope`) and show `reason` (`http-api#ask-without-a-server`).
+
 Run-only model selection and evidence paths do not rewrite the harness:
 
 ```bash

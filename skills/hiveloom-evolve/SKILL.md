@@ -34,7 +34,8 @@ hiveloom evolve ./h --experiment eval.yaml --yes --rounds 3 --json  # measured k
 
 Read `verdict` first: `actionable` means aim at the strong signal;
 `underpowered` means count a mechanism or collect runs, not compare rates;
-`diffuse` means the loss is content, not plumbing. See `hiveloom guide signal`.
+`diffuse` means the loss is content, not plumbing. See
+`hiveloom guide 'improving#locate-hiveloom-signal'`.
 
 Then diagnose the failed layer before proposing a change:
 
@@ -77,14 +78,13 @@ evidence runs. Metric metadata and raw traces do not enter this evidence path.
 
 ## Hard rules (enforced by the tool — don't fight them)
 
-- `guardrails`, `model`, `logging.redact`, `extensions`, `hooks`,
-  `mcp_servers`, `confinement`, `egress`, `evolution.auto_propose`,
-  `evolution.reflect`, `evolution.trace_excerpts`, `evolution.objectives`, and the `memory` budgets
-  (`enabled`, `max_entries`, `max_entry_chars`, `prompt_budget_chars`) can
-  **never** be changed by evolution. `memory.entries` can: one lesson appended
-  or replaced per proposal. Don't try to weaken them by other means either; if a guardrail is
-  genuinely wrong, change it deliberately via `hiveloom add guardrail` /
-  `hiveloom set` and say so.
+- The safety layer (`guardrails`, `model`, `confinement`, `egress`,
+  `logging.redact`, `mcp_servers` and more) can **never** be changed by
+  evolution. The full list:
+  `confinement#what-evolution-can-never-change`. Don't weaken it by other
+  means either; if a guardrail is genuinely wrong, change it deliberately via
+  `hiveloom add guardrail` / `hiveloom set` and say so.
+- `memory.entries` can change: one lesson appended or replaced per proposal.
 - Changes must fall within the harness's `evolution.mutable` set.
 - Regenerated code hooks always require explicit human approval — never
   auto-approve on the user's behalf.
@@ -161,6 +161,28 @@ once the user's labels back them (`research questions`, `research answer <id>
 pass|fail`). Relay those questions to the user: never answer a label on their
 behalf.
 
+## Continuous usage-driven autopilot
+
+A harness bootstrapped with `hiveloom bootstrap` (or configured with
+`evolution.autopilot.enabled: true`) continuously harvests real `run` failures,
+high-friction recoveries, `outcome` labels, and redacted tool-call recordings
+into `.hiveloom/autopilot/`, then runs detached background optimization cycles
+when milestones cross:
+
+```bash
+hiveloom autopilot status ./h --json
+hiveloom autopilot run ./h --sync --json
+hiveloom autopilot pause ./h --json
+hiveloom autopilot resume ./h --json
+hiveloom autopilot rollback ./h --json
+```
+
+In `auto_confirmed` mode, improvements confirmed on `working.jsonl` and
+non-regressing on sealed `regression.jsonl` (including `tools/confined/*.py`
+helpers, skills, playbooks, and `loop.steps`) auto-promote after saving a
+snapshot, and automatically roll back if post-promotion live runs regress.
+Reference: `hiveloom guide 'improving#autopilot'`.
+
 ## When evolve is the wrong tool
 
 - The harness was **misconstructed** (wrong tool set, missing validator):
@@ -170,4 +192,4 @@ behalf.
 - There's **no verifiable definition of done**: add a validator first —
   validators are the reward signal evolution optimizes against.
 
-Full loop and topology details: `docs/deploying-and-evolving.md`.
+Everything in one place: `hiveloom guide improving`.

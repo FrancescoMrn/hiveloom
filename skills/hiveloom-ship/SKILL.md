@@ -4,11 +4,11 @@ description: >-
   Package a hiveloom harness into a portable artifact, deploy it (zip or
   Docker), trust foreign harness folders, and close the deploy-anywhere-
   keep-evolving loop by collecting traces back. Use when shipping a harness to
-  another machine/CI/production, receiving one from elsewhere, or setting up
-  the run→collect→evolve→redeploy cycle, and expose harnesses to other agents
-  as MCP tools. Triggers: "package the harness", "deploy the harness",
-  "hiveloom package/trust", "collect traces back", "mcp serve", "let my agent
-  call the harness".
+  another machine/CI/production, receiving one from elsewhere, serving one over
+  HTTP to a backend, or setting up the run→collect→evolve→redeploy cycle.
+  Triggers: "package the harness", "deploy the harness", "hiveloom
+  package/trust", "hiveloom serve", "call the harness from my backend",
+  "collect traces back".
 ---
 
 # Shipping a hiveloom harness
@@ -46,65 +46,70 @@ HIVELOOM_TRUST=always hiveloom run .   # CI (or `never` to refuse)
 Never blanket-trust on a user's behalf — surface what the folder's hooks do
 first (read `tools/`, `validators/`, `hooks/`, `extensions:`).
 
-## Serve to agents (MCP)
+## Serve over HTTP
 
-The agent-facing front door: each harness becomes an MCP tool an agent can
-call, returning `{status, output, reason, cost_usd, turns, run_id, verdicts}`
-— `status: success` means the output passed the harness's validators.
-
-```bash
-hiveloom mcp serve ./h ./other            # stdio; one run_<name> tool each
-hiveloom registry add ./h                 # register once...
-hiveloom mcp serve --registered           # ...serve everything registered
-hiveloom mcp serve ./h --concurrency 2 --max-depth 3
-                                          # bound parallel runs / delegation depth
-HIVELOOM_API_KEY=k hiveloom mcp serve --registered --http --port 8765
-                                          # streamable HTTP at /mcp, Bearer-gated
-```
-
-A run that could not start at all (missing key, untrusted folder) comes back
-as `status: "error"` with the reason — data the calling agent can read, not a
-protocol error. Startup failures go to stderr with an exit code; stdout stays
-the protocol channel.
-
-### Harness → harness
-
-The caller can be a harness too — point its `mcp_servers` at a peer's server:
+`hiveloom serve` is how an application uses a harness. The caller is a backend,
+never a browser: the key opens every run.
 
 ```bash
-hiveloom add mcp-server --name peer --stdio-command hiveloom \
-  --stdio-arg mcp --stdio-arg serve --stdio-arg /srv/harnesses/summarizer \
-  --env-from-host ANTHROPIC_API_KEY=ANTHROPIC_API_KEY \
-  --timeout-seconds 300 --dir ./h
+hiveloom trust ./h                                   # the server never prompts
+HIVELOOM_API_KEY=k hiveloom serve ./h --port 8080
 
-# or over HTTP
-hiveloom add mcp-server --name peer --url https://harnesses.internal/mcp \
-  --header-env 'X-API-Key=HIVELOOM_API_KEY' --timeout-seconds 300 --dir ./h
+curl -X POST http://localhost:8080/v1/runs \
+  -H 'Authorization: Bearer k' -H 'Content-Type: application/json' \
+  -d '{"input": "the task input"}'
 ```
 
-- **Forward the key explicitly.** A stdio child gets a minimal environment
-  (hiveloom adds only `HIVELOOM_HOME`/`HIVELOOM_DB`, so the peer shares this
-  machine's Hive and trust store). API keys are never auto-forwarded: use
-  `env_from_host_env`, or give the peer folder its own `.env`. Agent hosts
-  (Claude Code/Desktop) also start `mcp serve` with a minimal environment.
-- **Size the timeout.** `timeout_seconds` must cover the peer's whole run
-  (>= its `max_wall_clock_seconds`); a caller timeout only *asks* the peer to
-  stop at its next turn boundary.
-- **The chain is bounded.** The caller's run id, harness identity, depth and
-  chain travel in the request `_meta`: the peer's run is linked as a child
-  (`hiveloom lineage`), and a chain deeper than `--max-depth` or one that
-  revisits a harness is refused as `status: "error"`.
-- **Artifacts survive the hop** — a peer run's artifacts come back on the
-  caller's `RunResult.artifacts`.
+- `status: "success"` means the output passed the harness's validators. Branch
+  on `status`, not on the HTTP code: a run that failed its checks still
+  completed.
+- Input is always literal text. A caller can never read a server file by naming
+  its path.
+- `serve <project>` serves every harness under `/v1/harnesses/{slug}/…`. A
+  server on one harness answers there and at `/v1/…`.
+- Several harnesses: give the backend the project address, `POST /v1/messages`. It
+  picks the harness from each one's `description`, so write there what the harness
+  does and does not do. `GET /v1/requests?status=unrouted` lists what no harness
+  could take: read it before you propose a new one (`http-api#the-project-address`).
+- Put what the project is for in `project.yaml` as `description`. Requests about
+  something else then end as `out_of_scope` and are not on that list
+  (`http-api#what-the-project-is-for`).
+- A message in plain words is read into the harness's `input_schema`. When `missing` is
+  not empty, show the question in `reply` and post the answer with the same
+  `session_id` (`http-api#words-become-fields`).
+- Messages may be answered in plain words; `kind` says so. Have code that needs data
+  send `"expect": "result"` (`http-api#results-and-replies`).
+- For a typed caller, declare `input_schema` and an `output_schema` validator,
+  then hand over `GET …/openapi.json`.
+- Conversations: `sessions` and `messages`. Documents: `files`. Reference
+  records: `data/{collection}`, which a confined tool queries at
+  `data/<collection>.db`. In a project, `/v1/files` and `/v1/data` hold what every
+  harness may read. Long work: `mode: "async"` with a signed
+  `callback_url`.
+- Have the backend post `outcomes` with `corrected_output` whenever a person or
+  a downstream system changes an answer. That is what autopilot improves from.
+- Everything else (idempotency, errors, limits, restarts): `http-api`.
+- `GET /healthz` answers without the key, for probes.
+- Served runs land in the Hive like any other, so they feed evolution too.
 
-Every server also exposes `list_harnesses`: the catalog with each harness's
-measured fitness (runs, success rate, avg cost/turns from the Hive), so a
-calling agent picks on evidence. Rules to preserve: input is always literal
-text (a caller can never read server files by naming one); trust is enforced
-per directory at startup and the command never prompts (stdout is the
-protocol) — `hiveloom trust <dir>` first for foreign folders; a non-loopback
-`--http` bind without `HIVELOOM_API_KEY` is refused. Runs delegated by other
-agents land in the Hive like any other, so they feed evolution too.
+## Deploy a project to a cloud server
+
+Only with a server and token the user supplies.
+
+```bash
+hiveloom cloud login https://app.example.com --token hl_live_…
+hiveloom cloud link --project prj_… --json   # writes project.yaml, pulls what is missing
+hiveloom cloud push --json                   # deploys the harnesses whose files changed
+hiveloom cloud sync --json                   # uploads journals and outcomes, pulls evolved versions
+```
+
+- Exit `4` with a non-empty `conflicts`: a harness changed on both sides and was
+  left alone. Show the user both versions; `pull --force` takes the cloud's,
+  `push --force` deploys the local one. Do not choose for them.
+- `push` also takes the `description` in `project.yaml` along (`described: true`).
+- `sync` never deploys local edits. Commit what `pull` and `sync` bring back.
+- The account token is only sent to the server the user logged in to, whatever
+  `project.yaml` says.
 
 ## The deploy-anywhere-keep-evolving loop
 
@@ -129,4 +134,4 @@ evolution then produces a clean, reviewable diff.
 
 The Hive is single-machine SQLite — many replicas can't write one Hive
 concurrently; trace collection is manual; judging is human-in-the-loop.
-Details and topologies: `docs/deploying-and-evolving.md`.
+Details and topologies: `hiveloom guide deploying`.
