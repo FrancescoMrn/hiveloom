@@ -480,7 +480,8 @@ def test_the_sandboxs_tmp_is_private(tmp_path: Path):
 @sandboxed
 def test_a_database_opens_without_exposing_what_surrounds_the_working_directory(tmp_path: Path):
     """SQLite stats every parent of its file, so a hidden parent made all of
-    them unopenable. Allowing that must not make the parent readable."""
+    them unopenable. Allowing that must not show what else the parent holds:
+    macOS refuses the listing, Linux lists a private tree with only the mounts."""
     work = tmp_path / "work"
     work.mkdir()
     (tmp_path / "neighbour.txt").write_text("someone else's")
@@ -491,8 +492,11 @@ def test_a_database_opens_without_exposing_what_surrounds_the_working_directory(
     probe = (
         "import os, sqlite3\n"
         "print(sqlite3.connect('data.db').execute('SELECT count(*) FROM t').fetchone())\n"
-        f"for act in (lambda: os.listdir({str(tmp_path)!r}),"
-        f" lambda: open({str(tmp_path / 'neighbour.txt')!r}).read()):\n"
+        "def others():\n"
+        f"    names = set(os.listdir({str(tmp_path)!r})) - {{'work'}}\n"
+        "    if not names: raise PermissionError\n"
+        "    return names\n"
+        f"for act in (others, lambda: open({str(tmp_path / 'neighbour.txt')!r}).read()):\n"
         "    try: print('LEAK', act())\n"
         "    except OSError: print('hidden')\n"
     )

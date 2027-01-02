@@ -129,7 +129,8 @@ def test_interpreter_linked_under_home_runs_but_the_rest_of_home_stays_unreadabl
 
     The worker is exec'd through a symlink inside a hidden HOME, as with uv's
     ``cpython-3.13`` minor-version link. It must start, while a secret beside
-    that link and a dotfile in HOME stay out of reach. (Here HOME sits under
+    that link and a dotfile in HOME stay out of reach. A folder on the way to
+    the link may be listed, as on Linux, if it shows nothing else. (Here HOME sits under
     the temporary tree too; the policy-level check in ``test_confine.py``
     pins the home rule on its own.)
     """
@@ -162,7 +163,8 @@ def test_interpreter_linked_under_home_runs_but_the_rest_of_home_stays_unreadabl
         "                 os.path.join(pythons, 'beside-the-link.txt'), pythons, home):\n"
         "        try:\n"
         "            if os.path.isdir(path):\n"
-        "                os.listdir(path)\n"
+        "                if not set(os.listdir(path)) - {'.local', 'cpython-link'}:\n"
+        "                    raise PermissionError\n"
         "            else:\n"
         "                with open(path, encoding='utf-8') as fh:\n"
         "                    fh.read()\n"
