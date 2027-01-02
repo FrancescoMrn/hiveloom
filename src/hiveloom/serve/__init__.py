@@ -1,17 +1,15 @@
-"""Serving a harness over HTTP: the simple deployment server and the control plane.
+"""Harnesses as a backend API.
 
-Two distinct surfaces live here:
-
-- ``simple.py`` — :class:`HarnessServer`, the stdlib HTTP server behind
-  ``hiveloom serve`` (and the docker ``--serve`` entrypoint): ``GET /healthz``
-  plus ``POST /runs``, optional ``HIVELOOM_API_KEY`` bearer auth.
-- ``app.py``/``keys.py``/``auth.py``/``runslots.py`` — the bearer-authorized
-  control plane behind ``hiveloom control-plane``: a scoped operational subset
-  of the CLI over HTTP. See ``docs/control-plane.md``.
+- ``simple.py``: :class:`HarnessServer`, the HTTP server behind ``hiveloom serve``.
+- ``engine.py``: capacity, queueing and sessions; how a request becomes a run.
+- ``stores.py``: what the server keeps (sessions, files, data) in one folder.
+- ``openapi.py`` and ``webhooks.py``: the typed contract and signed callbacks.
+- ``router.py``: the project's own address, which picks a harness.
+- ``ask.py``: the same request from this process, without a server.
 """
 
-from __future__ import annotations
-
+from hiveloom.serve.ask import ask
+from hiveloom.serve.engine import RunRecord
 from hiveloom.serve.simple import HarnessServer, serve_forever
 
-__all__ = ["HarnessServer", "serve_forever"]
+__all__ = ["HarnessServer", "RunRecord", "ask", "serve_forever"]

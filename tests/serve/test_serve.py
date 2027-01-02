@@ -10,13 +10,14 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
 from hiveloom.errors import SpecError
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.models.provider import ModelResponse
 from hiveloom.serve import HarnessServer
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 
 _VALID_SUMMARY = json.dumps(
     {"title": "Fox", "summary": "A fox jumps a dog.", "key_points": ["fox", "dog"]}
@@ -244,7 +245,7 @@ def test_a_malformed_conversation_is_a_422_not_a_500(server):
 
 def test_served_runs_return_artifacts(tmp_path):
     """A served harness must be able to drive a UI, not just return text."""
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     harness = tmp_path / "art"
     construct.init_harness(harness, name="art", task="Emit an artifact.")
