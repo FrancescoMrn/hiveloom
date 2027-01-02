@@ -7,17 +7,18 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES, REPO_ROOT
 from research_director_script import ScriptedDirector
 
 from hiveloom.errors import SpecError
+from hiveloom.evolve.research.engine import DirectorSession, Engine
+from hiveloom.evolve.research.program import Program, init_program
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import text_response, tool_response
 from hiveloom.models.provider import ModelProvider
-from hiveloom.research.engine import DirectorSession, Engine
-from hiveloom.research.program import Program, init_program
 from hiveloom.spec.loader import load_spec
 
-SIGNAL_LAB = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "signal-lab"
+SIGNAL_LAB = HARNESSES / "signal-lab"
 
 
 @pytest.fixture()
@@ -265,7 +266,7 @@ def fetch(run_context=None):
 def test_a_gain_whose_predicted_mechanism_did_not_move_is_kept_as_improved(
     tmp_path: Path, monkeypatch
 ):
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     monkeypatch.setenv("HIVELOOM_TRUST", "always")
     flaky = tmp_path / "flaky"
@@ -321,7 +322,7 @@ def test_rounds_budget_and_time_each_stop_a_program(lab: Path):
 
 
 def test_a_later_program_is_briefed_on_what_earlier_ones_learned(lab: Path):
-    from hiveloom.research.engine import DirectorSession
+    from hiveloom.evolve.research.engine import DirectorSession
 
     Engine(init_program(lab, "first", _charter()), director_provider=ScriptedDirector()).run()
     second = init_program(lab, "second", _charter())
@@ -413,7 +414,7 @@ class TwoFixDirector(ModelProvider):
 
 
 def test_a_second_confirmed_fix_of_the_same_round_is_stacked_not_lost(tmp_path, monkeypatch):
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     monkeypatch.setenv("HIVELOOM_TRUST", "always")
     two = tmp_path / "two"
@@ -441,7 +442,7 @@ def test_a_second_confirmed_fix_of_the_same_round_is_stacked_not_lost(tmp_path, 
 
 
 def test_three_way_merges_combine_what_each_winner_added():
-    from hiveloom.research.engine import _CONFLICT, _merge3, _merge_entries
+    from hiveloom.evolve.research.engine import _CONFLICT, _merge3, _merge_entries
 
     base = "You are the desk.\nAnswer in JSON.\n"
     # Two rules appended at the same point: both kept, the incumbent's first.
@@ -494,10 +495,10 @@ def test_research_changes_name_the_harness_objectives_so_the_gate_accepts_them()
     from types import SimpleNamespace
 
     from hiveloom.evolve.evolver import MutationProposal, gate
-    from hiveloom.research.engine import Engine
+    from hiveloom.evolve.research.engine import Engine
     from hiveloom.spec.loader import load_spec
 
-    spec = load_spec(Path(__file__).resolve().parents[1] / "harnesses" / "ranked-retrieval")
+    spec = load_spec(REPO_ROOT / "harnesses" / "ranked-retrieval")
     assert spec.evolution.objectives, "the fixture must declare metric objectives"
     expect = Engine._objective_expectations
 

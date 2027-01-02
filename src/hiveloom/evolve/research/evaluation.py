@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from hiveloom.evals import EvalCase, ScorerOutput
-from hiveloom.metrics import RunMetric
+from hiveloom.logging.metrics import RunMetric
 
 from .contract import Contract, applies, check_deterministic, load_contract
 from .judges import JudgePanel
@@ -53,9 +53,9 @@ def metric_name(criterion_id: str) -> str:
     return f"criterion.{criterion_id}"
 
 
-EXTENSION = '''"""Registered by hiveloom.research for this program's eval; not user code."""
+EXTENSION = '''"""Registered by hiveloom.evolve.research for this program's eval; not user code."""
 
-from hiveloom.research.evaluation import register
+from hiveloom.evolve.research.evaluation import register
 
 
 def hiveloom_extension(hive):
@@ -135,7 +135,7 @@ def score_run(contract: Contract, panel: JudgePanel, request: str, output: str,
 
 
 def register(hive) -> None:
-    from hiveloom.catalog import ParamSpec
+    from hiveloom.harness.catalog import ParamSpec
 
     hive.register_dataset(
         "research_cases",

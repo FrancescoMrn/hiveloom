@@ -7,12 +7,13 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from typer.testing import CliRunner
 
 from hiveloom.cli import app
 from hiveloom.spec.loader import load_spec
 
-RESEARCH_LAB = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "research-lab"
+RESEARCH_LAB = HARNESSES / "research-lab"
 
 
 @pytest.fixture()
@@ -60,8 +61,8 @@ def test_research_mode_builds_a_charter_when_the_harness_has_none(lab: Path):
 
 
 def test_research_mode_resumes_by_name_and_refuses_a_finished_program(lab: Path):
-    from hiveloom.research import service
-    from hiveloom.research.program import Program
+    from hiveloom.evolve.research import service
+    from hiveloom.evolve.research.program import Program
 
     # One unit only, as if the terminal closed; then resume by name.
     service.autonomous(lab, program="p", until="unit")

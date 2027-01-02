@@ -3,20 +3,20 @@
 import json
 import runpy
 import shutil
-from pathlib import Path
 
 import pytest
+from fixture_paths import REPO_ROOT
 from pydantic import ValidationError
 from research_director_script import UPPERCASE_RULE, _task, _tool_results
 from test_research_engine import SIGNAL_LAB, _charter
 
+from hiveloom.evolve.research.charter import Charter
+from hiveloom.evolve.research.engine import Engine
+from hiveloom.evolve.research.ppc import PPCSession
+from hiveloom.evolve.research.program import Program, init_program
 from hiveloom.models.capabilities import IdentityEvidence, ModelProbeResult
 from hiveloom.models.fake import text_response, tool_response
 from hiveloom.models.provider import ModelProvider
-from hiveloom.research.charter import Charter
-from hiveloom.research.engine import Engine
-from hiveloom.research.ppc import PPCSession
-from hiveloom.research.program import Program, init_program
 
 
 class PPCDirector(ModelProvider):
@@ -189,7 +189,7 @@ def test_missing_probe_skips_composition(tmp_path):
 
 
 def test_saved_article_pilot_composes_format_and_complete_quote(tmp_path):
-    pilot = Path(__file__).parents[1] / "evals" / "research-ppc"
+    pilot = REPO_ROOT / "evals" / "research-ppc"
     build = runpy.run_path(str(pilot / "build.py"))["build"]
     target = tmp_path / "articles"
     build(target, "claude/claude-haiku-4-5", "claude/claude-haiku-4-5")

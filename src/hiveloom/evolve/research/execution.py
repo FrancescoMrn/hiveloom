@@ -47,7 +47,7 @@ class ToolClass:
 
 
 def classify(spec: HarnessSpec) -> list[ToolClass]:
-    from hiveloom import catalog
+    from hiveloom.harness import catalog
 
     tags_of = {name: list(entry.tags) for name, entry in catalog.CATALOGS["tools"].items()}
     classes: list[ToolClass] = []
@@ -62,7 +62,9 @@ def classify(spec: HarnessSpec) -> list[ToolClass]:
                 default = None
             classes.append(ToolClass(ref.builtin, "builtin", tags, default))
         elif isinstance(ref, CodeToolRef):
-            classes.append(ToolClass(ref.code.rsplit(":", 1)[-1], "code", [], None))
+            default = "sandbox" if ref.confined else None
+            kind = "confined_code" if ref.confined else "code"
+            classes.append(ToolClass(ref.code.rsplit(":", 1)[-1], kind, [], default))
     for server in spec.mcp_servers:
         classes.append(ToolClass(server.name, "mcp", [], None))
     return classes
@@ -124,12 +126,14 @@ def resolve(spec: HarnessSpec, execution: Execution) -> ResolvedPolicy:
             )
             continue
         if mode == "sandbox" and entry.name not in _SANDBOXABLE:
-            if entry.name == "shell" and not spec.confinement.network:
+            if entry.kind == "confined_code":
+                pass  # OS-confined subprocess tool with network=False inside candidate copy
+            elif entry.name == "shell" and not spec.confinement.network:
                 pass  # confined shell without network: effects stay in the copy
             else:
                 policy.errors.append(
                     f"execution.tools.{entry.name}: sandbox applies to file writes, notes, "
-                    "and shell under a no-network confinement only"
+                    "confined code tools, and shell under a no-network confinement only"
                 )
                 continue
         policy.tools[entry.name] = mode

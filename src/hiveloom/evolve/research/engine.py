@@ -24,10 +24,9 @@ from typing import Any
 
 import yaml
 
-from hiveloom import runner
 from hiveloom.errors import SpecError
-from hiveloom.eval_runner import case_key_for, resume_eval, run_eval
 from hiveloom.evals import case_model_input
+from hiveloom.evals.runner import case_key_for, resume_eval, run_eval
 from hiveloom.evolve import stats
 from hiveloom.evolve.assess import (
     MIN_PAIRS,
@@ -39,8 +38,12 @@ from hiveloom.evolve.assess import (
 from hiveloom.evolve.evolver import MutationProposal, apply_proposal, gate
 from hiveloom.evolve.signal import locate_signal
 from hiveloom.logging.hive import Hive
+from hiveloom.logging.trace import TraceRedactor
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import dump_spec, load_spec, spec_to_dict
 from hiveloom.spec.schema import HarnessSpec
+from hiveloom.tools.builtin import safe_path
+from hiveloom.tools.registry import ToolError
 
 from .concepts import ConceptsEngine, FrameTools
 from .execution import ResearchToolPolicy, resolve
@@ -50,9 +53,31 @@ from .program import Program, _covered
 DIRECTOR_DIR = Path(__file__).parent / "director"
 PHASE_TOOLS = {
     "frame": {"brief", "propose_contract", "add_cases", "ask", "note"},
-    "hypothesize": {"brief", "runs", "excerpt", "diff", "register_hypothesis",
-                    "design_experiment", "move_budget", "note"},
-    "interpret": {"brief", "runs", "excerpt", "diff", "interpret", "ask", "note"},
+    "hypothesize": {
+        "brief",
+        "runs",
+        "excerpt",
+        "diff",
+        "search_traces",
+        "read_run_turn",
+        "read_candidate_file",
+        "register_hypothesis",
+        "design_experiment",
+        "move_budget",
+        "note",
+    },
+    "interpret": {
+        "brief",
+        "runs",
+        "excerpt",
+        "diff",
+        "search_traces",
+        "read_run_turn",
+        "read_candidate_file",
+        "interpret",
+        "ask",
+        "note",
+    },
 }
 
 
@@ -445,7 +470,7 @@ class Engine(ConceptsEngine):
         whose eval id is saved *before* any cell runs, so an interrupted unit
         resumes the same eval on its next step rather than paying for it again.
         """
-        from hiveloom.eval_runner import load_eval_manifest, new_eval_run_id
+        from hiveloom.evals.runner import load_eval_manifest, new_eval_run_id
 
         judged_before = self.panel().spent_usd if self.charter.concepts_mode else 0.0
         inflight = state.setdefault("inflight", {})
@@ -677,6 +702,8 @@ class Engine(ConceptsEngine):
             "guard_ok": guard_ok,
             "measured_effect": round(effect, 4),
             "success_gain": round((success.after or 0.0) - (success.before or 0.0), 4),
+            "before_rate": success.before,
+            "after_rate": success.after,
             "success": success.describe(),
             "target_measure": target.describe(),
             "summary": assessment.summary,
@@ -726,8 +753,17 @@ class Engine(ConceptsEngine):
             for metric in wanted
         ]
 
-    def make_experiment(self, state: dict[str, Any], base: str, hypothesis: dict[str, Any],
-                        changes: list[dict[str, Any]], **extra: Any) -> tuple[dict, str]:
+    def make_experiment(
+        self,
+        state: dict[str, Any],
+        base: str,
+        hypothesis: dict[str, Any],
+        changes: list[dict[str, Any]],
+        *,
+        prose_changes: list[dict[str, Any]] | None = None,
+        code_changes: list[dict[str, Any]] | None = None,
+        **extra: Any,
+    ) -> tuple[dict, str]:
         """A candidate from ``base`` plus ``changes`` (gated), queued as an experiment."""
         base_spec = load_spec(self.program.candidate_dir(base))
         proposal = MutationProposal.model_validate({
@@ -736,11 +772,19 @@ class Engine(ConceptsEngine):
             "objective_expectations": self._objective_expectations(
                 base_spec, hypothesis["target"]),
             "yaml_changes": changes,
+            "prose_changes": prose_changes or [],
+            "code_changes": code_changes or [],
         })
         verdict = gate(base_spec, proposal)
         if verdict.rejected:
             raise ValueError("refused by the gate: " + "; ".join(
                 f"{r['path']}: {r['reason']}" for r in verdict.rejected))
+        if verdict.code_changes:
+            bad = ", ".join(c.file for c in verdict.code_changes)
+            raise ValueError(
+                "research experiments may only modify confined helper tools under "
+                f"tools/confined/*.py (paired with confined: true in tools); refused: {bad}"
+            )
         # Numbered past every folder on disk too: an interrupted unit can leave a
         # candidate folder its state never recorded.
         on_disk = [int(p.name[1:]) for p in (self.program.root / "candidates").glob("c*")
@@ -748,7 +792,15 @@ class Engine(ConceptsEngine):
         candidate = f"c{max([len(state['candidates']) - 1, *on_disk]) + 1}"
         directory = self.program.copy_candidate(self.program.candidate_dir(base), candidate)
         try:
-            applied = apply_proposal(directory, proposal, hive=None, apply_yaml=True)
+            applied = apply_proposal(
+                directory,
+                proposal,
+                hive=None,
+                apply_yaml=True,
+                approve_confined_code=lambda _: True,
+                approve_prose=lambda _: True,
+                approve_code=None,
+            )
         except Exception as exc:
             import shutil
 
@@ -771,19 +823,41 @@ class Engine(ConceptsEngine):
                 raise ValueError("the changes produced no difference from the incumbent")
             raise ValueError(f"this exact harness was already tested as {tested}; its "
                              "verdict stands")
-        state["candidates"][candidate] = {
-            "parent": base, "hypothesis": hypothesis["id"],
+        cand_info: dict[str, Any] = {
+            "parent": base,
+            "hypothesis": hypothesis["id"],
             "changes": [c.model_dump(mode="json") for c in applied.applied_yaml],
             "version": version,
         }
-        experiment = {"id": f"e{len(state['experiments']) + len(state['pending_experiments']) + 1}",
-                      "round": state["round"], "hypothesis": hypothesis["id"],
-                      "candidate": candidate, "base": base,
-                      "changes": state["candidates"][candidate]["changes"], **extra}
+        if verdict.prose_changes:
+            cand_info["prose_changes"] = [c.model_dump(mode="json") for c in verdict.prose_changes]
+        if verdict.confined_code_changes:
+            cand_info["code_changes"] = [
+                c.model_dump(mode="json") for c in verdict.confined_code_changes
+            ]
+        state["candidates"][candidate] = cand_info
+        experiment: dict[str, Any] = {
+            "id": f"e{len(state['experiments']) + len(state['pending_experiments']) + 1}",
+            "round": state["round"],
+            "hypothesis": hypothesis["id"],
+            "candidate": candidate,
+            "base": base,
+            "changes": cand_info["changes"],
+            **extra,
+        }
+        if "prose_changes" in cand_info:
+            experiment["prose_changes"] = cand_info["prose_changes"]
+        if "code_changes" in cand_info:
+            experiment["code_changes"] = cand_info["code_changes"]
         state["pending_experiments"].append(experiment)
+        changed_paths = [
+            *[c["path"] for c in experiment["changes"]],
+            *[c["file"] for c in cand_info.get("prose_changes", [])],
+            *[c["file"] for c in cand_info.get("code_changes", [])],
+        ]
         self.program.ledger.append("experiment_designed", experiment=experiment["id"],
                                    hypothesis=hypothesis["id"], candidate=candidate,
-                                   paths=[c["path"] for c in experiment["changes"]], **extra)
+                                   paths=changed_paths, **extra)
         return experiment, _short_diff(base_spec, load_spec(directory))
 
     def _tool_problem(self, base: str, candidate: str) -> str | None:
@@ -820,9 +894,6 @@ class Engine(ConceptsEngine):
         if [s.model_dump(mode="json") for s in after.mcp_servers] != \
                 [s.model_dump(mode="json") for s in before.mcp_servers]:
             return "MCP servers cannot change inside a program"
-        if after.delegation.model_dump(mode="json") != before.delegation.model_dump(mode="json"):
-            return ("delegation cannot change inside a program: a peer runs its own tools, "
-                    "outside the research execution policy")
         return None
 
     def _stack(self, state: dict[str, Any], kept: dict[str, Any],
@@ -836,24 +907,55 @@ class Engine(ConceptsEngine):
         reported, not forced.
         """
         queued, skipped = [], []
-        incumbent_raw = spec_to_dict(load_spec(self.program.candidate_dir(kept["candidate"])))
+        kept_dir = self.program.candidate_dir(kept["candidate"])
+        incumbent_raw = spec_to_dict(load_spec(kept_dir))
         for experiment in runners_up:
-            base_raw = spec_to_dict(load_spec(self.program.candidate_dir(experiment["base"])))
-            rebased = []
+            base_dir = self.program.candidate_dir(experiment["base"])
+            base_raw = spec_to_dict(load_spec(base_dir))
+            rebased: list[dict[str, Any]] | None = []
             for change in experiment["changes"]:
                 value = _rebase(change, base_raw, incumbent_raw)
                 if value is _CONFLICT:
                     rebased = None
                     break
                 rebased.append({**change, "value": value})
+            prose_stack = experiment.get("prose_changes") or []
+            code_stack = experiment.get("code_changes") or []
+            file_conflict = False
+            for fc in [*prose_stack, *code_stack]:
+                rel = fc["file"]
+                base_txt = (
+                    (base_dir / rel).read_text(encoding="utf-8")
+                    if (base_dir / rel).is_file()
+                    else None
+                )
+                kept_txt = (
+                    (kept_dir / rel).read_text(encoding="utf-8")
+                    if (kept_dir / rel).is_file()
+                    else None
+                )
+                if kept_txt != base_txt and kept_txt != fc["source"]:
+                    file_conflict = True
+                    break
             hypothesis = next(h for h in state["hypotheses"]
                               if h["id"] == experiment["hypothesis"])
-            if not rebased:
+            if (
+                file_conflict
+                or rebased is None
+                or (not rebased and not prose_stack and not code_stack)
+            ):
                 skipped.append(experiment["id"])
                 continue
             try:
-                stacked, _ = self.make_experiment(state, kept["candidate"], hypothesis, rebased,
-                                                  stacked_from=experiment["id"])
+                stacked, _ = self.make_experiment(
+                    state,
+                    kept["candidate"],
+                    hypothesis,
+                    rebased,
+                    prose_changes=prose_stack or None,
+                    code_changes=code_stack or None,
+                    stacked_from=experiment["id"],
+                )
             except ValueError as exc:
                 skipped.append(f"{experiment['id']} ({exc})")
                 continue
@@ -907,9 +1009,16 @@ class Engine(ConceptsEngine):
             strength = "supported"  # the right direction, too few pairs to be sure
         else:
             strength = "provisional"
-        return {"ran": True, "strength": strength, "success": success.describe(),
-                "improved_pairs": success.improved_pairs, "worsened_pairs": success.worsened_pairs,
-                "p_value": round(p, 4)}
+        return {
+            "ran": True,
+            "strength": strength,
+            "success": success.describe(),
+            "before_rate": success.before,
+            "after_rate": success.after,
+            "improved_pairs": success.improved_pairs,
+            "worsened_pairs": success.worsened_pairs,
+            "p_value": round(p, 4),
+        }
 
     # ------------------------------------------------------------------ #
     # Director
@@ -965,32 +1074,43 @@ class Engine(ConceptsEngine):
 
         base = self.program.base
         live = load_spec(base)
-        changes, conflicts = self._promotion_changes(state, live)
+        changes, prose_changes, code_changes, conflicts = self._promotion_bundle(state, live)
+        total_changes = len(changes) + len(prose_changes) + len(code_changes)
         strength = (state.get("confirmation") or {}).get("strength") or "provisional"
         first = next((h for h in state["hypotheses"]
                       if h["id"] == self._kept_chain(state)[0]["hypothesis"]), None)
         proposal = MutationProposal.model_validate({
-            "rationale": f"research program '{self.program.name}': {len(changes)} change(s), "
+            "rationale": f"research program '{self.program.name}': {total_changes} change(s), "
                          f"evidence {strength}",
             "target": ({"signal": first["target"], "expect": first["expect"]}
                        if first else None),
             "objective_expectations": self._objective_expectations(
                 live, first["target"] if first else None),
             "yaml_changes": changes,
+            "prose_changes": prose_changes,
+            "code_changes": code_changes,
         })
         result = gate(live, proposal)
+        if result.code_changes:
+            conflicts.extend(c.file for c in result.code_changes)
+            result.code_changes = []
         if conflicts:
             result.rejected.extend({"path": path, "reason": "the live harness changed this "
                                     "since the program started, and the edits conflict"}
                                    for path in conflicts)
             result.accepted = []
+            result.confined_code_changes = []
+            result.prose_changes = []
+        promotable = bool(
+            result.accepted or result.confined_code_changes or result.prose_changes
+        )
         now = _now()
         row = {
             "id": f"prop_{uuid4().hex[:16]}",
             "harness_name": live.identity,
             "spec_version_hash": spec_version_hash(live, base),
             "dedup_key": f"research:{self.program.key()}",
-            "status": "pending" if result.accepted else "rejected",
+            "status": "pending" if promotable else "rejected",
             "trigger": "research",
             "rationale": proposal.rationale,
             "proposal_json": proposal.model_dump_json(),
@@ -1000,11 +1120,11 @@ class Engine(ConceptsEngine):
                 "experiments": [e["id"] for e in state["experiments"] if e.get("kept")],
                 "confirmation": state.get("confirmation"),
             }),
-            "apply_result_json": None if result.accepted else json.dumps(
+            "apply_result_json": None if promotable else json.dumps(
                 {"reason": "the live harness no longer accepts these changes"
                  + (f" (conflicting edits to {', '.join(conflicts)})" if conflicts else "")}),
             "created_at": now,
-            "resolved_at": None if result.accepted else now,
+            "resolved_at": None if promotable else now,
         }
         with Hive() as hive:
             stored = hive.insert_proposal(row)
@@ -1013,35 +1133,79 @@ class Engine(ConceptsEngine):
                "status": stored.get("status", row["status"])}
         self.program.ledger.append("promotion_queued", proposal_id=row["id"],
                                    status=row["status"], strength=strength,
-                                   changes=len(changes))
+                                   changes=total_changes)
         return {"proposal_id": row["id"], "status": row["status"], "strength": strength,
-                "changes": len(changes)}
+                "changes": total_changes}
 
     def _promotion_changes(self, state: dict[str, Any], live) -> tuple[list[dict], list[str]]:
-        """What the program changed (c0 → incumbent), re-expressed on the live spec.
+        changes, _prose, _code, conflicts = self._promotion_bundle(state, live)
+        return changes, conflicts
 
-        The live harness may have been edited while the program ran; a promotion
-        of full values computed against the old base would silently undo those
-        edits. Each changed path is merged three-way instead, and a real
-        conflict is reported rather than forced.
-        """
-        start = spec_to_dict(load_spec(self.program.candidate_dir("c0")))
-        final = spec_to_dict(load_spec(self.program.candidate_dir(state["incumbent"])))
+    def _promotion_bundle(
+        self, state: dict[str, Any], live
+    ) -> tuple[list[dict], list[dict], list[dict], list[str]]:
+        """What the program changed (c0 → incumbent), re-expressed on the live spec and files."""
+        c0_dir = self.program.candidate_dir("c0")
+        final_dir = self.program.candidate_dir(state["incumbent"])
+        live_dir = self.program.base
+        start = spec_to_dict(load_spec(c0_dir))
+        final = spec_to_dict(load_spec(final_dir))
         now = spec_to_dict(live)
         paths: list[str] = []
+        prose_files: list[str] = []
+        code_files: list[str] = []
         for step in self._kept_chain(state):
             for change in step["changes"]:
                 path = change["path"][:-2] if change["path"].endswith(".+") else change["path"]
                 if path not in paths:
                     paths.append(path)
-        changes, conflicts = [], []
+            for pc in step.get("prose_changes", []):
+                if pc["file"] not in prose_files:
+                    prose_files.append(pc["file"])
+            for cc in step.get("code_changes", []):
+                if cc["file"] not in code_files:
+                    code_files.append(cc["file"])
+        changes, prose_out, code_out, conflicts = [], [], [], []
         for path in paths:
             value = _rebase({"path": path, "value": _at(final, path)}, start, now)
             if value is _CONFLICT:
                 conflicts.append(path)
             elif value != _at(now, path):
                 changes.append({"path": path, "value": value})
-        return changes, conflicts
+
+        def _read_opt(root: Path, rel: str) -> str | None:
+            fp = root / rel
+            return fp.read_text(encoding="utf-8") if fp.is_file() else None
+
+        for rel in prose_files:
+            c0_txt = _read_opt(c0_dir, rel)
+            fin_txt = _read_opt(final_dir, rel)
+            live_txt = _read_opt(live_dir, rel)
+            if fin_txt is None or fin_txt == live_txt:
+                continue
+            if live_txt == c0_txt:
+                prose_out.append({"file": rel, "source": fin_txt})
+            elif c0_txt is not None and live_txt is not None:
+                merged = _merge3(c0_txt, live_txt, fin_txt)
+                if merged is None:
+                    conflicts.append(rel)
+                elif merged != live_txt:
+                    prose_out.append({"file": rel, "source": merged})
+            else:
+                conflicts.append(rel)
+
+        for rel in code_files:
+            c0_txt = _read_opt(c0_dir, rel)
+            fin_txt = _read_opt(final_dir, rel)
+            live_txt = _read_opt(live_dir, rel)
+            if fin_txt is None or fin_txt == live_txt:
+                continue
+            if live_txt == c0_txt:
+                code_out.append({"file": rel, "source": fin_txt})
+            else:
+                conflicts.append(rel)
+
+        return changes, prose_out, code_out, conflicts
 
     def _report(self, state: dict[str, Any]) -> str:
         charter = self.charter
@@ -1418,7 +1582,265 @@ class DirectorSession(FrameTools):
         info = self.state["candidates"].get(candidate)
         if info is None:
             raise ValueError(f"no candidate {candidate}")
-        return {"candidate": candidate, "parent": info["parent"], "changes": info["changes"]}
+        out: dict[str, Any] = {
+            "candidate": candidate,
+            "parent": info["parent"],
+            "changes": info["changes"],
+        }
+        if info.get("prose_changes"):
+            out["prose_changes"] = [c["file"] for c in info["prose_changes"]]
+        if info.get("code_changes"):
+            out["code_changes"] = [c["file"] for c in info["code_changes"]]
+        return out
+
+    def _redactor(self) -> TraceRedactor:
+        spec = load_spec(self.engine.program.candidate_dir("c0"))
+        return TraceRedactor(
+            patterns=spec.logging.redact.patterns,
+            keys=spec.logging.redact.keys,
+            paths=spec.logging.redact.paths,
+        )
+
+    def _search_traces(
+        self,
+        query: str,
+        candidate: str = "",
+        status: str = "",
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        query_text = query.strip()
+        if not query_text:
+            raise ValueError("query must not be empty")
+        if len(query_text) > 256:
+            raise ValueError("query must be at most 256 characters")
+        cap = max(1, min(int(limit), 40))
+        engine = self.engine
+        if not candidate or candidate == "incumbent":
+            cands = [self.state["incumbent"]]
+        elif candidate == "*":
+            cands = list(self.state["candidates"])
+        elif candidate in self.state["candidates"]:
+            cands = [candidate]
+        else:
+            raise ValueError(f"no candidate {candidate!r}")
+
+        try:
+            pattern: re.Pattern[str] | None = re.compile(query_text, re.IGNORECASE)
+        except re.error:
+            pattern = None
+        needle = query_text.casefold()
+        redactor = self._redactor()
+        matches: list[dict[str, Any]] = []
+        truncated = False
+
+        with Hive() as hive:
+            for cand in cands:
+                for run in engine._working_runs(hive, cand, self.state):
+                    if status == "failed":
+                        if not run["failed"]:
+                            continue
+                    elif status == "passed":
+                        if run["failed"]:
+                            continue
+                    elif status and run["status"] != status:
+                        continue
+                    row = hive.get_run(run["run_id"]) or {}
+                    trace_path = row.get("trace_path")
+                    if not trace_path or not Path(trace_path).is_file():
+                        continue
+                    for line in Path(trace_path).read_text(encoding="utf-8").splitlines():
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        etype = str(event.get("type") or "")
+                        if etype not in (
+                            "run_started",
+                            "context_append",
+                            "model_response",
+                            "tool_call",
+                            "tool_result",
+                            "verification_result",
+                            "step_violation",
+                            "run_finished",
+                        ):
+                            continue
+                        seq = int(event.get("seq") or 0)
+                        safe_payload = redactor.redact(event.get("payload") or {})
+                        rendered = json.dumps(safe_payload, ensure_ascii=False)
+                        span: tuple[int, int] | None = None
+                        if pattern is not None:
+                            found = pattern.search(rendered)
+                            if found is not None:
+                                span = found.span()
+                        else:
+                            idx = rendered.casefold().find(needle)
+                            if idx >= 0:
+                                span = (idx, idx + len(needle))
+                        if span is None:
+                            continue
+                        lo = max(0, span[0] - 160)
+                        hi = min(len(rendered), span[1] + 160)
+                        snippet = rendered[lo:hi]
+                        if lo > 0:
+                            snippet = "..." + snippet
+                        if hi < len(rendered):
+                            snippet = snippet + "..."
+                        matches.append(
+                            {
+                                "run_id": run["run_id"],
+                                "candidate": cand,
+                                "status": run["status"],
+                                "seq": seq,
+                                "event_type": etype,
+                                "snippet": snippet,
+                            }
+                        )
+                        if len(matches) >= cap:
+                            truncated = True
+                            break
+                    if truncated:
+                        break
+                if truncated:
+                    break
+        return {"query": query_text, "matches": matches, "truncated": truncated}
+
+    def _read_run_turn(
+        self,
+        run_id: str,
+        seq: int = 0,
+        window: int = 3,
+        max_chars: int = 6000,
+    ) -> dict[str, Any]:
+        engine = self.engine
+        with Hive() as hive:
+            row = hive.get_run(run_id)
+            allowed = {
+                r["run_id"]
+                for c in self.state["candidates"]
+                for r in engine._working_runs(hive, c, self.state)
+            }
+        if row is None or run_id not in allowed:
+            raise ValueError(f"run {run_id} is not a working-split run of this program")
+        trace_path = row.get("trace_path")
+        if not trace_path or not Path(trace_path).is_file():
+            raise ValueError(f"trace journal for run {run_id} is unavailable")
+
+        redactor = self._redactor()
+        raw_events: list[dict[str, Any]] = []
+        for line in Path(trace_path).read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = str(event.get("type") or "")
+            if etype in (
+                "run_started",
+                "context_append",
+                "model_response",
+                "turn_truncated",
+                "tool_call",
+                "tool_result",
+                "tool_spilled",
+                "step_started",
+                "step_violation",
+                "step_completed",
+                "step_failed",
+                "verification_result",
+                "run_finished",
+            ):
+                raw_events.append(event)
+
+        win = max(0, min(int(window), 15))
+        budget = max(500, min(int(max_chars), 16000))
+        if seq <= 0:
+            selected = raw_events[: 2 * win + 1]
+        else:
+            center = next(
+                (i for i, ev in enumerate(raw_events) if int(ev.get("seq") or 0) >= seq),
+                max(0, len(raw_events) - 1),
+            )
+            lo = max(0, center - win)
+            hi = min(len(raw_events), center + win + 1)
+            selected = raw_events[lo:hi]
+
+        rendered_events: list[dict[str, Any]] = []
+        spent = 0
+        per_event_cap = max(400, budget // max(1, len(selected)))
+        last_seq = 0
+        for ev in selected:
+            ev_seq = int(ev.get("seq") or 0)
+            etype = str(ev.get("type") or "")
+            payload = redactor.redact(ev.get("payload") or {})
+            if etype == "run_started":
+                payload = {"input": str(payload.get("input") or "")[:per_event_cap]}
+            text_form = json.dumps(payload, ensure_ascii=False)
+            if len(text_form) > per_event_cap:
+                payload = {"excerpt": text_form[:per_event_cap] + "...", "truncated": True}
+            entry_len = len(json.dumps(payload, ensure_ascii=False))
+            if rendered_events and spent + entry_len > budget:
+                break
+            rendered_events.append({"seq": ev_seq, "type": etype, "payload": payload})
+            spent += entry_len
+            last_seq = ev_seq
+
+        later = [
+            int(ev.get("seq") or 0)
+            for ev in raw_events
+            if int(ev.get("seq") or 0) > last_seq
+        ]
+        return {
+            "run_id": run_id,
+            "status": row.get("status"),
+            "total_events": len(raw_events),
+            "events": rendered_events,
+            "next_seq": later[0] if later else None,
+        }
+
+    def _read_candidate_file(
+        self,
+        candidate: str = "",
+        path: str = "harness.yaml",
+        max_chars: int = 8000,
+    ) -> dict[str, Any]:
+        cand = candidate or self.state["incumbent"]
+        if cand not in self.state["candidates"]:
+            raise ValueError(f"no candidate {cand!r}")
+        cand_dir = self.engine.program.candidate_dir(cand)
+        try:
+            target = safe_path(cand_dir, path)
+        except ToolError as exc:
+            raise ValueError(f"cannot read '{path}': {exc}") from exc
+
+        allowed_roots = ("tools/", "skills/", "playbooks/", "schemas/", "validators/")
+        rel = target.relative_to(cand_dir.resolve()).as_posix()
+        if rel != "harness.yaml" and not rel.startswith(allowed_roots):
+            raise ValueError(
+                f"'{rel}' is outside readable behavioral paths "
+                "(harness.yaml, tools/, skills/, playbooks/, schemas/, validators/)"
+            )
+        available: list[str] = ["harness.yaml"]
+        for sub in ("tools", "skills", "playbooks", "schemas", "validators"):
+            sub_dir = cand_dir / sub
+            if sub_dir.is_dir():
+                for fp in sorted(sub_dir.rglob("*")):
+                    if fp.is_file() and "__pycache__" not in fp.parts:
+                        available.append(fp.relative_to(cand_dir).as_posix())
+        if not target.is_file():
+            raise ValueError(
+                f"file '{rel}' not found in {cand} (available: {', '.join(available)})"
+            )
+        redactor = self._redactor()
+        cap = max(500, min(int(max_chars), 24000))
+        content = str(redactor.redact(target.read_text(encoding="utf-8", errors="replace")))
+        truncated = len(content) > cap
+        return {
+            "candidate": cand,
+            "path": rel,
+            "content": content[:cap],
+            "truncated": truncated,
+            "available_files": available,
+        }
 
     # -- acts --------------------------------------------------------------- #
     def _register_hypothesis(self, claim: str, levers: list[str], target: str, expect: str,
@@ -1456,9 +1878,14 @@ class DirectorSession(FrameTools):
                                        "prior", "falsifier")})
         return {"registered": hypothesis["id"]}
 
-    def _design_experiment(self, hypothesis_id: str,
-                           changes: list[dict[str, Any]],
-                           decisions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _design_experiment(
+        self,
+        hypothesis_id: str,
+        changes: list[dict[str, Any]] | None = None,
+        prose_changes: list[dict[str, Any]] | None = None,
+        code_changes: list[dict[str, Any]] | None = None,
+        decisions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         if decisions:
             raise ValueError("decisions are only accepted in the PPC compose phase")
         engine, state = self.engine, self.state
@@ -1469,23 +1896,49 @@ class DirectorSession(FrameTools):
         if len(this_round) >= engine.charter.experiments_per_round:
             raise ValueError(f"this round already has {len(this_round)} experiment(s), the "
                              "charter's maximum")
-        if not changes:
-            raise ValueError("an experiment needs at least one change")
-        changes = [_normalize_change(change, engine.charter.levers) for change in changes]
+        raw_changes = changes or []
+        raw_prose = prose_changes or []
+        raw_code = code_changes or []
+        if not raw_changes and not raw_prose and not raw_code:
+            raise ValueError(
+                "an experiment needs at least one YAML, prose, or confined code change"
+            )
+        norm_changes = [_normalize_change(c, engine.charter.levers) for c in raw_changes]
         levers = engine.charter.levers
-        for change in changes:
+        for change in norm_changes:
             path = str(change.get("path", ""))
             if not _covered(path, levers):
                 raise ValueError(f"change path '{path}' is outside the charter's levers")
+        for pc in raw_prose:
+            pfile = Path(str(pc.get("file", ""))).as_posix()
+            needed = "skills" if pfile.startswith("skills/") else "playbooks"
+            if not _covered(needed, levers):
+                raise ValueError(
+                    f"prose change '{pfile}' requires '{needed}' in the charter's levers"
+                )
+        if raw_code and not _covered("tools", levers):
+            raise ValueError("confined code changes require 'tools' in the charter's levers")
         plan = engine._plan(state)
         if plan is not None and plan.cost_mean > 0 and \
                 not engine.program.budget.can_afford("experiments", plan.cost_mean):
             raise ValueError("the experiments pool cannot pay for another experiment")
         base = state["incumbent"]
-        experiment, diff = engine.make_experiment(state, base, hypothesis, changes)
+        experiment, diff = engine.make_experiment(
+            state,
+            base,
+            hypothesis,
+            norm_changes,
+            prose_changes=raw_prose or None,
+            code_changes=raw_code or None,
+        )
         hypothesis["status"] = "designed"
-        return {"experiment": experiment["id"], "candidate": experiment["candidate"],
-                "diff": diff}
+        return {
+            "experiment": experiment["id"],
+            "candidate": experiment["candidate"],
+            "diff": diff,
+            "prose_files": [p["file"] for p in experiment.get("prose_changes", [])],
+            "code_files": [c["file"] for c in experiment.get("code_changes", [])],
+        }
 
     def _move_budget(self, source: str, target: str, usd: float) -> dict[str, Any]:
         refusal = self.engine.program.budget.move(source, target, float(usd))

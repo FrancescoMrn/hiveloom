@@ -120,7 +120,7 @@ def resume_interrupted(harness_dirs: list[str | Path]) -> list[dict[str, Any]]:
 
 def progress(harness_dir: str | Path, name: str, state: dict[str, Any]) -> dict | None:
     """How far the eval now running has got: its purpose and cells done of total."""
-    from hiveloom.eval_runner import load_eval_manifest
+    from hiveloom.evals.runner import load_eval_manifest
 
     current = job(harness_dir, name)
     if not current or not current["running"]:
@@ -195,7 +195,7 @@ def experiment_runs(state: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     Run ids open in the workbench's Trace view like any other run: this is how a
     verdict is read case by case.
     """
-    from hiveloom.eval_runner import case_key_for, load_eval_manifest
+    from hiveloom.evals.runner import case_key_for, load_eval_manifest
 
     evals = {"c0": state.get("baseline_eval")}
     for experiment in state["experiments"]:
@@ -330,12 +330,29 @@ def _now() -> str:
 # Autonomous evolve: `hiveloom evolve --research`
 # --------------------------------------------------------------------------- #
 #: What an automatic charter lets the director change when evolution allows it.
-AUTO_LEVERS = ("system_prompt", "loop.max_turns", "memory.entries")
+AUTO_LEVERS = (
+    "system_prompt",
+    "loop.max_turns",
+    "loop.steps",
+    "loop.on_tool_error",
+    "context.compaction",
+    "context.tool_results",
+    "skills",
+    "playbooks",
+    "memory.entries",
+)
+#: Full scaffolding levers for autopilot / self-improving harnesses (adds tools & policies).
+SCAFFOLDING_LEVERS = (
+    *AUTO_LEVERS,
+    "loop.policy",
+    "context.strategy",
+    "tools",
+)
 
 
 def director_selector(model: str | None) -> str:
     """A provider/model selector for the director; a bare id is a Claude model."""
-    from hiveloom.generate.llm import DEFAULT_STRONG_MODEL
+    from hiveloom.harness.generate.llm import DEFAULT_STRONG_MODEL
 
     model = (model or "").strip() or DEFAULT_STRONG_MODEL
     return model if "/" in model else f"claude/{model}"
@@ -343,11 +360,13 @@ def director_selector(model: str | None) -> str:
 
 def auto_charter(harness_dir: str | Path, *, eval_file: str | None = None,
                  director: str | None = None, budget: float | None = None,
-                 rounds: int | None = None, tools: dict[str, str] | None = None) -> dict:
+                 rounds: int | None = None, tools: dict[str, str] | None = None,
+                 include_scaffolding_tools: bool = False) -> dict:
     """A charter for an unattended program, built from the harness itself."""
     base = harness_path(harness_dir).parent
     spec = load_spec(base)
-    levers = [lever for lever in AUTO_LEVERS
+    pool = SCAFFOLDING_LEVERS if include_scaffolding_tools else AUTO_LEVERS
+    levers = [lever for lever in pool
               if any(lever == m or lever.startswith(m + ".") for m in spec.evolution.mutable)
               and not any(lever == f or lever.startswith(f + ".") for f in spec.evolution.frozen)]
     if not levers:
@@ -445,7 +464,13 @@ def autonomous(harness_dir: str | Path, *, program: str | None = None,
         from hiveloom.logging.hive import Hive
 
         with Hive() as hive:
-            result = proposals_mod.apply_proposal_by_id(hive, base, promotion["proposal_id"])
+            result = proposals_mod.apply_proposal_by_id(
+                hive,
+                base,
+                promotion["proposal_id"],
+                approve_confined_code=lambda _: True,
+                approve_prose=lambda _: True,
+            )
         applied = {"changed": result.changed, "new_version_hash": result.new_version_hash}
         engine.program.ledger.append("promotion_applied", proposal_id=promotion["proposal_id"],
                                      new_version_hash=result.new_version_hash)
@@ -539,7 +564,7 @@ def charter_form(harness_dir: str | Path) -> dict[str, Any]:
     frozen = list(spec.evolution.frozen)
     levers = []
     for path in spec.evolution.mutable:
-        if path == "delegation" or any(path == f or path.startswith(f + ".") for f in frozen):
+        if any(path == f or path.startswith(f + ".") for f in frozen):
             continue
         levers.append({"path": path, "default": path in AUTO_LEVERS})
     evals = []

@@ -32,7 +32,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from hiveloom.eval_runner import case_key_for
+from hiveloom.evals.runner import case_key_for
 from hiveloom.logging.hive import Hive
 from hiveloom.spec.loader import load_spec
 
@@ -83,7 +83,7 @@ def read_seeds(base: Path, value: str | None) -> list[Case]:
 
 
 class ConceptsEngine:
-    """Mixed into :class:`~hiveloom.research.engine.Engine`."""
+    """Mixed into :class:`~hiveloom.evolve.research.engine.Engine`."""
 
     # -- plumbing ------------------------------------------------------------- #
     @property
@@ -107,7 +107,7 @@ class ConceptsEngine:
     def _strong(self, selector: str):
         if selector in self._models:
             return self._models[selector]
-        from hiveloom.generate.llm import build_strong_model
+        from hiveloom.harness.generate.llm import build_strong_model
 
         self._models[selector] = build_strong_model(selector, self.program.base)
         return self._models[selector]

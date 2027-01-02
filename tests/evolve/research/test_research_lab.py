@@ -15,12 +15,12 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from typer.testing import CliRunner
 
 from hiveloom.cli import app
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-RESEARCH_LAB = REPO_ROOT / "tests" / "fixtures" / "harnesses" / "research-lab"
+RESEARCH_LAB = HARNESSES / "research-lab"
 GRAMS = "Quote shipping for a 2500 g parcel to zone 2 for customer C-100."
 
 

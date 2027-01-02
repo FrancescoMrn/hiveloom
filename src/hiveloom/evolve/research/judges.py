@@ -112,7 +112,7 @@ class JudgePanel:
     # -- models -------------------------------------------------------------- #
     def _model(self, selector: str):
         if selector not in self._strong:
-            from hiveloom.generate.llm import build_strong_model
+            from hiveloom.harness.generate.llm import build_strong_model
 
             self._strong[selector] = build_strong_model(selector, self._base)
         return self._strong[selector]

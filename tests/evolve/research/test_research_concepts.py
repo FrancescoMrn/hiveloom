@@ -7,19 +7,20 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
 from hiveloom.errors import SpecError
+from hiveloom.evolve.research.charter import Charter
+from hiveloom.evolve.research.contract import Contract, applies, check_deterministic
+from hiveloom.evolve.research.dataset import Case, CaseStore, drop_near_duplicates
+from hiveloom.evolve.research.engine import Engine
+from hiveloom.evolve.research.judges import JudgePanel, cohen_kappa, parse_verdict
+from hiveloom.evolve.research.program import Program, init_program
+from hiveloom.evolve.research.questions import QuestionBox
 from hiveloom.models.fake import text_response, tool_response
 from hiveloom.models.provider import ModelProvider
-from hiveloom.research.charter import Charter
-from hiveloom.research.contract import Contract, applies, check_deterministic
-from hiveloom.research.dataset import Case, CaseStore, drop_near_duplicates
-from hiveloom.research.engine import Engine
-from hiveloom.research.judges import JudgePanel, cohen_kappa, parse_verdict
-from hiveloom.research.program import Program, init_program
-from hiveloom.research.questions import QuestionBox
 
-RESEARCH_LAB = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "research-lab"
+RESEARCH_LAB = HARNESSES / "research-lab"
 
 
 def _criterion(**check):
@@ -292,7 +293,7 @@ def test_a_director_that_games_the_working_cases_is_caught_by_the_sealed_ones(la
 
     # The contract is the only measure here: billing's own validator would
     # otherwise reject the made-up prices before the contract is read.
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     construct.remove_item(lab, "validators/billing_check.py:validate")
     init_program(lab, "gamed", lab / "research-concepts.yaml")
@@ -316,8 +317,9 @@ def test_a_director_that_games_the_working_cases_is_caught_by_the_sealed_ones(la
 
 
 def test_a_run_only_a_distrusted_judge_decided_loses_that_verdict(tmp_path, monkeypatch):
-    from hiveloom import construct, runner
-    from hiveloom.research.evaluation import label_outcomes
+    from hiveloom.evolve.research.evaluation import label_outcomes
+    from hiveloom.harness import construct
+    from hiveloom.runtime import runner
 
     monkeypatch.setenv("HIVELOOM_TRUST", "always")
     construct.init_harness(tmp_path / "h", name="h", task="t")

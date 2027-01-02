@@ -13,14 +13,15 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from research_director_script import _task, _tool_results
 
+from hiveloom.evolve.research.engine import Engine
+from hiveloom.evolve.research.program import init_program
 from hiveloom.models.fake import text_response, tool_response
 from hiveloom.models.provider import ModelProvider
-from hiveloom.research.engine import Engine
-from hiveloom.research.program import init_program
 
-RESEARCH_LAB = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "research-lab"
+RESEARCH_LAB = HARNESSES / "research-lab"
 
 
 @pytest.fixture()

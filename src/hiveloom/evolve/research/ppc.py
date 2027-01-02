@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from hiveloom.eval_runner import case_key_for
+from hiveloom.evals.runner import case_key_for
 from hiveloom.logging.hive import Hive
 
 from .engine import DirectorSession, _normalize_change, _run_example
@@ -112,6 +112,15 @@ class PPCSession(DirectorSession):
     def _excerpt(self, run_id, max_events=40):
         return self.reader._excerpt(run_id, max_events)
 
+    def _search_traces(self, query, candidate="", status="", limit=15):
+        return self.reader._search_traces(query, candidate=candidate, status=status, limit=limit)
+
+    def _read_run_turn(self, run_id, seq=0, window=3, max_chars=6000):
+        return self.reader._read_run_turn(run_id, seq=seq, window=window, max_chars=max_chars)
+
+    def _read_candidate_file(self, candidate="", path="harness.yaml", max_chars=8000):
+        return self.reader._read_candidate_file(candidate=candidate, path=path, max_chars=max_chars)
+
     def comparison(self):
         state, engine = self.state, self.engine
         probes = [e for e in state["experiments"] if e["round"] == state["round"]
@@ -148,7 +157,17 @@ class PPCSession(DirectorSession):
             raise ValueError("PPC compares all candidates on success_rate increase")
         return super()._register_hypothesis(**arguments)
 
-    def _design_experiment(self, hypothesis_id, changes, decisions=None):
+    def _design_experiment(
+        self,
+        hypothesis_id,
+        changes=None,
+        prose_changes=None,
+        code_changes=None,
+        decisions=None,
+    ):
+        if prose_changes or code_changes:
+            raise ValueError("PPC strategy only supports YAML changes")
+        changes = changes or []
         state = self.state
         if any(e.get("ppc_role") == self.role and e["round"] == state["round"]
                for e in [*state["experiments"], *state["pending_experiments"]]):

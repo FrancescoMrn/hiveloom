@@ -7,16 +7,17 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from research_director_script import ScriptedDirector
 
-from hiveloom import construct
+from hiveloom.evolve.research.engine import Engine
+from hiveloom.evolve.research.program import Program, init_program
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.models.provider import ModelProvider
-from hiveloom.research.engine import Engine
-from hiveloom.research.program import Program, init_program
 
-SIGNAL_LAB = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "signal-lab"
-RESEARCH_LAB = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "research-lab"
+SIGNAL_LAB = HARNESSES / "signal-lab"
+RESEARCH_LAB = HARNESSES / "research-lab"
 
 
 @pytest.fixture()
@@ -80,7 +81,7 @@ def test_a_crash_mid_experiment_resumes_without_losing_or_repeating_work(lab: Pa
     assert all(count >= 1 for count in per_eval.values())
     # The interrupted experiment resumed its own eval instead of starting another.
     [experiment] = [e for e in state["experiments"] if e["id"] == "e1"]
-    from hiveloom.eval_runner import _eval_dir
+    from hiveloom.evals.runner import _eval_dir
 
     manifests = {
         path.parent.name
@@ -171,7 +172,7 @@ def test_an_examiner_that_writes_nothing_blocks_the_program_with_a_reason(tmp_pa
 
 
 def test_a_program_cannot_be_stepped_by_two_processes_at_once(lab: Path):
-    from hiveloom.research.program import ProgramBusy
+    from hiveloom.evolve.research.program import ProgramBusy
 
     program = init_program(lab, "busy", _charter())
     with program.lock():
@@ -203,7 +204,7 @@ def test_a_stop_sent_while_a_unit_runs_survives_that_unit(lab: Path):
 
 
 def test_case_ids_stay_unique_when_the_director_repeats_itself(tmp_path):
-    from hiveloom.research.dataset import Case, CaseStore
+    from hiveloom.evolve.research.dataset import Case, CaseStore
 
     store = CaseStore(tmp_path)
     for batch in (["a", "b", "a2"], ["b", "c"], ["d", "e"]):
@@ -249,8 +250,8 @@ def test_two_programs_never_share_a_run_key(lab: Path):
 
 
 def test_a_judge_that_errors_abstains_and_is_asked_again(tmp_path):
-    from hiveloom.research.contract import Contract
-    from hiveloom.research.judges import JudgePanel
+    from hiveloom.evolve.research.contract import Contract
+    from hiveloom.evolve.research.judges import JudgePanel
 
     criterion = Contract.model_validate({"criteria": [
         {"id": "c", "says": "says hello", "check": {"kind": "judge", "rubric": "hello"}}
@@ -367,7 +368,7 @@ def test_a_promotion_that_conflicts_with_a_live_edit_is_rejected_with_the_path(l
 
 
 def test_a_candidate_cannot_bring_tools_the_charter_never_classified(lab: Path):
-    from hiveloom.research.engine import DirectorSession
+    from hiveloom.evolve.research.engine import DirectorSession
 
     program = init_program(lab, "tools", _charter(levers=["system_prompt", "tools"]))
     engine = Engine(program, director_provider=ScriptedDirector())
@@ -403,7 +404,7 @@ def load_spec_of(program, candidate):
 
 
 def test_merges_accept_the_same_change_twice_and_lessons_merge_per_id():
-    from hiveloom.research.engine import _CONFLICT, _merge3, _merge_entries, _rebase
+    from hiveloom.evolve.research.engine import _CONFLICT, _merge3, _merge_entries, _rebase
 
     base = "one\ntwo\n"
     assert _merge3(base, "one\nTWO\n", "one\nTWO\n") == "one\nTWO\n"  # both made the same edit
@@ -419,22 +420,8 @@ def test_merges_accept_the_same_change_twice_and_lessons_merge_per_id():
     assert _merge_entries([a], [a2], [{"id": "a", "v": 3}]) is _CONFLICT
 
 
-def test_delegation_is_never_a_research_lever_and_is_off_in_research_runs(lab: Path):
-    from hiveloom.errors import SpecError
-    from hiveloom.spec.loader import load_spec
-
-    with pytest.raises(SpecError, match="delegation"):
-        init_program(lab, "deleg", _charter(levers=["system_prompt", "delegation"]))
-    construct.set_value(lab, "delegation.enabled", True)
-    program = init_program(lab, "off", _charter())
-    assert load_spec(program.candidate_dir("c0")).delegation.enabled is False
-    assert load_spec(lab).delegation.enabled is True  # the live harness keeps it
-    [started] = program.ledger.of_kind("program_started")
-    assert started["data"]["delegation_disabled"] is True
-
-
 def test_dropping_a_classified_tool_is_allowed(lab: Path):
-    from hiveloom.research.engine import DirectorSession
+    from hiveloom.evolve.research.engine import DirectorSession
 
     construct.add_tool(lab, builtin="file_read")
     program = init_program(lab, "drop", _charter(levers=["system_prompt", "tools"]))
@@ -460,7 +447,7 @@ def test_an_eval_that_cannot_resume_is_started_again(lab: Path):
     state["inflight"] = {"baseline": "eval_" + "0" * 16}
     program.save_state(state)
     # A manifest that exists but can no longer be resumed.
-    from hiveloom import eval_runner
+    from hiveloom.evals import runner as eval_runner
 
     calls = {"n": 0}
     real = eval_runner.load_eval_manifest
@@ -470,7 +457,7 @@ def test_an_eval_that_cannot_resume_is_started_again(lab: Path):
             return object()
         return real(eval_run_id)
 
-    import hiveloom.research.engine as engine_mod
+    import hiveloom.evolve.research.engine as engine_mod
 
     original = engine_mod.resume_eval
 
@@ -492,8 +479,8 @@ def test_an_eval_that_cannot_resume_is_started_again(lab: Path):
 
 
 def test_an_unreadable_judge_reply_is_asked_again(tmp_path):
-    from hiveloom.research.contract import Contract
-    from hiveloom.research.judges import JudgePanel
+    from hiveloom.evolve.research.contract import Contract
+    from hiveloom.evolve.research.judges import JudgePanel
 
     criterion = Contract.model_validate({"criteria": [
         {"id": "c", "says": "says hello", "check": {"kind": "judge", "rubric": "hello"}}

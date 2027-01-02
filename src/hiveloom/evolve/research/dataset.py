@@ -27,7 +27,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from hiveloom.context.memory_select import _terms
+from hiveloom.runtime.context.memory_select import _terms
 
 Provenance = Literal["seed", "director", "examiner"]
 #: Cosine similarity at or above which a working case copies a sealed one.

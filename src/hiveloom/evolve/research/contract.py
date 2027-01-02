@@ -10,7 +10,7 @@ the user cares about and how it is checked:
   no trust required;
 * **judge** checks score the output against a rubric with a model ensemble,
   and count only while the judges agree with the user's own labels (see
-  :mod:`hiveloom.research.judges`).
+  :mod:`hiveloom.evolve.research.judges`).
 
 The director drafts a contract; the user approves it (with sample cases) before
 any money is spent on changes. An approved contract is frozen as

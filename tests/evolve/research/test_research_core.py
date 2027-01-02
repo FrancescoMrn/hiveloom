@@ -9,10 +9,10 @@ import pytest
 import yaml
 
 from hiveloom.errors import SpecError
-from hiveloom.research.budget import Budget
-from hiveloom.research.charter import Charter, check_program_name, load_charter
-from hiveloom.research.ledger import Ledger
-from hiveloom.research.planning import CostModel, decide_look, look_sizes, power_plan
+from hiveloom.evolve.research.budget import Budget
+from hiveloom.evolve.research.charter import Charter, check_program_name, load_charter
+from hiveloom.evolve.research.ledger import Ledger
+from hiveloom.evolve.research.planning import CostModel, decide_look, look_sizes, power_plan
 
 CHARTER = {
     "goal": "Answer invoice questions exactly.",
@@ -140,8 +140,8 @@ def test_a_promotion_reports_what_happened_to_its_proposal_not_what_was_queued()
     """An applied promotion must not keep saying "pending — review and apply"."""
     import json as _json
 
+    from hiveloom.evolve.research.engine import _live_promotion
     from hiveloom.logging.hive import Hive
-    from hiveloom.research.engine import _live_promotion
 
     queued = {"proposal_id": "prop_live", "status": "pending", "changes": 1,
               "strength": "supported"}

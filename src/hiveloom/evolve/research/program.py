@@ -30,9 +30,10 @@ from typing import Any
 
 import yaml
 
-from hiveloom import construct, trust
 from hiveloom.errors import HiveloomError, SpecError
+from hiveloom.harness import construct
 from hiveloom.logging.trace import spec_version_hash
+from hiveloom.runtime.safety import trust
 from hiveloom.spec.loader import harness_path, load_spec
 from hiveloom.spec.schema import ALWAYS_FROZEN
 
@@ -188,15 +189,11 @@ def _init_concepts(base: Path, name: str, charter: Charter, spec, policy) -> Pro
     program = Program(base, name)
     c0 = program.copy_candidate(base, "c0")
     construct.set_value(c0, "id", program_key(spec.identity, name))
-    if spec.delegation.enabled:
-        # Research runs never hand work to a peer: its tools would run outside
-        # the research execution policy. The live harness keeps its delegation.
-        construct.set_value(c0, "delegation.enabled", False)
     seeds = seed_program(root, base, charter.concepts or "", charter.seeds)
     program.ledger.append(
         "program_started", name=name, mode="concepts",
         base_version=spec_version_hash(spec, base),
-        delegation_disabled=spec.delegation.enabled, base_identity=spec.identity,
+        base_identity=spec.identity,
         program_identity=load_spec(c0).identity, seeds=seeds,
         policy={"tools": policy.tools, "mcp": policy.mcp},
         charter=charter.model_dump(mode="json", exclude_none=True),
@@ -286,9 +283,6 @@ def init_program(
     problems: list[str] = []
     frozen = [*ALWAYS_FROZEN, *spec.evolution.frozen]
     for lever in charter.levers:
-        if _covered(lever, ["delegation"]) or _covered("delegation", [lever]):
-            problems.append(f"lever '{lever}' reaches delegation: a peer runs its own tools, "
-                            "outside the research execution policy")
         if not _covered(lever, spec.evolution.mutable):
             problems.append(f"lever '{lever}' is not in this harness's evolution.mutable")
         if any(_covered(lever, [f]) or _covered(f, [lever]) for f in frozen):
@@ -334,10 +328,6 @@ def init_program(
     program = Program(base, name)
     c0 = program.copy_candidate(base, "c0")
     construct.set_value(c0, "id", program_key(spec.identity, name))
-    if spec.delegation.enabled:
-        # Research runs never hand work to a peer: its tools would run outside
-        # the research execution policy. The live harness keeps its delegation.
-        construct.set_value(c0, "delegation.enabled", False)
 
     replayed = policy.replayed()
     recordings = 0
@@ -356,7 +346,6 @@ def init_program(
         "program_started",
         name=name,
         base_version=spec_version_hash(spec, base),
-        delegation_disabled=spec.delegation.enabled,
         base_identity=spec.identity,
         program_identity=load_spec(c0).identity,
         eval_id=validated.identity.eval_id,

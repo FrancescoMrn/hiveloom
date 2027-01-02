@@ -24,16 +24,27 @@ system_prompt: |
      hypothesis and verdict so far.
   2. Read the evidence before theorizing. `brief().evidence` lists failing
      runs behind each top signal with their task, output and first error; read
-     those, and open more with `runs(status=..., feature=...)` and
-     `excerpt(run_id)`. A hypothesis should name what the failing runs have in
-     common that the passing ones do not (a word in the request, an input
-     format, an error message), not a general virtue like "be careful".
-  3. A hypothesis names a mechanism, a target from the signal map, the direction
+     those, search across journals and full tool outputs with
+     `search_traces(query=...)`, inspect full turns with
+     `read_run_turn(run_id, seq=...)` or `excerpt(run_id)`, and inspect candidate
+     files with `read_candidate_file(candidate=..., path=...)`. A hypothesis
+     should name what the failing runs have in common that the passing ones do
+     not (a word in the request, an input format, an error message), not a
+     general virtue like "be careful".
+  3. Prefer deterministic scaffolding over fragile prompt bloat when the charter
+     allows those levers:
+     - `loop.steps` + `loop.policy: sequential_steps` to enforce ordered tool phases;
+     - `tools/confined/<name>.py` (`code_changes` + a `tools.+` YAML entry with
+       `confined: true`) for deterministic parsing, normalization, or calculation;
+     - `skills/<name>/SKILL.md` or `playbooks/<name>.md` (`prose_changes`) for
+       mode-specific guidance;
+     - `memory.entries.+` for concise standing constraints.
+  4. A hypothesis names a mechanism, a target from the signal map, the direction
      it will move, and what result would falsify it. Register it with
      `register_hypothesis` before designing its experiment.
-  4. Aim at what the sample can show. When the power plan says a success-rate
+  5. Aim at what the sample can show. When the power plan says a success-rate
      change is too small to detect, target a counted failure mechanism instead.
-  5. Change as little as the idea needs, so the result says something about the
+  6. Change as little as the idea needs, so the result says something about the
      idea. One idea per experiment.
      A change is `{"path": "system_prompt", "value": "<the whole new prompt>"}`:
      preserve the current prompt unless the task requests PPC composition.
@@ -41,9 +52,9 @@ system_prompt: |
      the `strategy: ppc` phase — the default `strategy: autonomous` path and all
      non-PPC strategies keep the incumbent prompt as-is.) In that phase, rewrite
      instructions when cited probe evidence supports the change.
-  6. A refuted or regressed idea stays refuted. Do not re-test it unless you have
+  7. A refuted or regressed idea stays refuted. Do not re-test it unless you have
      new evidence, and say what the evidence is.
-  7. In the interpret phase, the verdicts are final. Record what they teach, what
+  8. In the interpret phase, the verdicts are final. Record what they teach, what
      to try next, and whether to continue, pivot, or stop. Stop when the signal
      map shows the remaining failures are ones no lever in the charter can reach.
 
@@ -95,6 +106,12 @@ tools:
   description: 'Frame phase: add working cases for the drafted contract.'
 - code: tools/research.py:ask
   description: Ask the user a short question about a concept or a boundary.
+- code: tools/research.py:search_traces
+  description: Search working-split run journals and full tool outputs by substring or regex.
+- code: tools/research.py:read_run_turn
+  description: Read detailed redacted events of one working run around a sequence number.
+- code: tools/research.py:read_candidate_file
+  description: Read behavioral files (YAML, skills, playbooks, confined tools) from a candidate.
 mcp_servers: []
 playbooks: []
 context:
@@ -145,16 +162,6 @@ egress:
   mode: redact
   detect_credentials: true
   patterns: []
-delegation:
-  enabled: false
-  directory: local
-  when:
-  - model_choice
-  min_peer_success_rate: 0.0
-  min_peer_runs: 0
-  max_depth: 2
-  budget_share: 0.5
-  exclude: []
 evolution:
   enabled: false
   mutable:
@@ -164,7 +171,6 @@ evolution:
   - context.strategy
   - tools
   - memory.entries
-  - delegation
   frozen:
   - guardrails
   - model

@@ -72,6 +72,77 @@ def diff(candidate: str, run_context: dict[str, Any] | None = None) -> ToolResul
 
 @tool(
     description=(
+        "Search working-split run journals (and spilled tool outputs) by substring or regex. "
+        "candidate defaults to the incumbent; pass a candidate id (e.g. 'c1') or '*' for all "
+        "tested candidates. Never touches sealed holdout runs."
+    ),
+    tags=["read"],
+)
+def search_traces(
+    query: str,
+    candidate: str = "",
+    status: str = "",
+    limit: int = 15,
+    run_context: dict[str, Any] | None = None,
+) -> ToolResult:
+    return _call(
+        run_context,
+        "search_traces",
+        query=query,
+        candidate=candidate,
+        status=status,
+        limit=limit,
+    )
+
+
+@tool(
+    description=(
+        "Read detailed redacted events of a working-split run around journal sequence `seq` "
+        "(including expanded spilled tool outputs when present). Page forward using `next_seq`."
+    ),
+    tags=["read"],
+)
+def read_run_turn(
+    run_id: str,
+    seq: int = 0,
+    window: int = 3,
+    max_chars: int = 6000,
+    run_context: dict[str, Any] | None = None,
+) -> ToolResult:
+    return _call(
+        run_context,
+        "read_run_turn",
+        run_id=run_id,
+        seq=seq,
+        window=window,
+        max_chars=max_chars,
+    )
+
+
+@tool(
+    description=(
+        "Read a behavioral file (harness.yaml, skills/<name>/SKILL.md, playbooks/<name>.md, "
+        "tools/confined/<name>.py, schemas/*.json) from a tested candidate (default incumbent)."
+    ),
+    tags=["read"],
+)
+def read_candidate_file(
+    candidate: str = "",
+    path: str = "harness.yaml",
+    max_chars: int = 8000,
+    run_context: dict[str, Any] | None = None,
+) -> ToolResult:
+    return _call(
+        run_context,
+        "read_candidate_file",
+        candidate=candidate,
+        path=path,
+        max_chars=max_chars,
+    )
+
+
+@tool(
+    description=(
         "Register a falsifiable hypothesis before testing it. levers: the spec paths it "
         "would change (within the charter). target: a target from brief().signal.targets, "
         "or success_rate. expect: increase|decrease. by: the predicted change (optional). "
@@ -102,6 +173,13 @@ class Change(TypedDict):
     value: Any
 
 
+class FileChange(TypedDict):
+    """One prose or confined Python helper file to write in the candidate."""
+
+    file: str
+    source: str
+
+
 class CompositionDecision(TypedDict):
     """Evidence for retaining, rewriting or discarding an instruction."""
 
@@ -113,22 +191,32 @@ class CompositionDecision(TypedDict):
 
 @tool(
     description=(
-        "Design one experiment for a registered hypothesis: a list of changes "
-        "[{path, value}] applied to a copy of the incumbent. Dotted paths, e.g. "
-        "system_prompt or loop.max_turns; a list item by index, e.g. tools.0.description. "
-        "The engine runs and judges it; you do not."
+        "Design one experiment for a registered hypothesis: `changes` [{path, value}] on YAML "
+        "spec paths, plus optional `prose_changes` [{file, source}] for declared playbook "
+        "prompts or skills/<name>/SKILL.md (when 'playbooks'/'skills' are levers) and optional "
+        "`code_changes` [{file, source}] for confined Python helpers under "
+        "tools/confined/<name>.py (when 'tools' is a lever, paired with a tools entry setting "
+        "confined: true). The engine runs and judges it; you do not."
     ),
     tags=["write"],
 )
 def design_experiment(
     hypothesis_id: str,
-    changes: list[Change],
+    changes: list[Change] | None = None,
+    prose_changes: list[FileChange] | None = None,
+    code_changes: list[FileChange] | None = None,
     decisions: list[CompositionDecision] | None = None,
     run_context: dict[str, Any] | None = None,
 ) -> ToolResult:
-    return _call(run_context, "design_experiment", hypothesis_id=hypothesis_id,
-                 changes=[dict(change) for change in changes],
-                 decisions=[dict(d) for d in decisions] if decisions else None)
+    return _call(
+        run_context,
+        "design_experiment",
+        hypothesis_id=hypothesis_id,
+        changes=[dict(change) for change in (changes or [])],
+        prose_changes=[dict(p) for p in prose_changes] if prose_changes else None,
+        code_changes=[dict(c) for c in code_changes] if code_changes else None,
+        decisions=[dict(d) for d in decisions] if decisions else None,
+    )
 
 
 @tool(
