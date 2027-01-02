@@ -59,7 +59,7 @@ const HELP = `hiveloom-workbench ${VERSION}
   --port <n>        Port to serve the workbench on (default 8770).
   --host <addr>     Bind address (default 127.0.0.1). Use 0.0.0.0 when the
                     browser is not on this machine — a container, a VM.
-  --dir <path>      Offer one harness beyond the registry. Repeatable.
+  --dir <path>      Offer one more harness. Repeatable.
   --scan-dir <path> Discover harnesses recursively below a directory.
                     Repeatable. Defaults to ./harnesses when it exists.
   --python <path>   Interpreter to run the API with. Overrides detection.
@@ -129,8 +129,9 @@ function findPython(explicit) {
     candidates.push({ command: 'python', args: [] })
     // Last resort and the reason a user with no Python project still gets a
     // working workbench: uv fetches an interpreter and hiveloom on demand,
-    // into its own cache rather than into anything of theirs.
-    candidates.push({ command: 'uv', args: ['run', '--quiet', '--with', `hiveloom>=${MIN_HIVELOOM}`, 'python'] })
+    // into its own cache rather than into anything of theirs. The next major
+    // version may drop modules server.py imports, so it is never fetched.
+    candidates.push({ command: 'uv', args: ['run', '--quiet', '--with', `hiveloom>=${MIN_HIVELOOM},<${Number(MIN_HIVELOOM.split('.')[0]) + 1}`, 'python'] })
   }
 
   for (const candidate of candidates) {
@@ -145,7 +146,7 @@ function findPython(explicit) {
 }
 
 /** The oldest hiveloom this workbench runs against; server.py checks it too. */
-const MIN_HIVELOOM = '1.3.0'
+const MIN_HIVELOOM = '2.0.0'
 const PROBE =
   'import re, sys, hiveloom\n' +
   'found = tuple(int(p) for p in re.findall(r"\\d+", hiveloom.__version__)[:3])\n' +

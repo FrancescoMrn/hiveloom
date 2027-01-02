@@ -1,6 +1,6 @@
 {
   "name": "hiveloom-workbench",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "The Hiveloom workbench: a local inspector for building, running, and improving agent harnesses.",
   "keywords": ["hiveloom", "agents", "llm", "harness", "workbench", "inspector"],
@@ -23,7 +23,6 @@
     "web/",
     "server.py",
     "copilot/",
-    "interface-template.html",
     "README.md"
   ],
   "scripts": {
