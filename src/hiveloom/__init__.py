@@ -10,7 +10,8 @@ construction API that the CLI and generator both drive, and the embedding SDK:
                          on_event=lambda e: print(e.type))
 
 SDK surface (semver-stable): :func:`run_harness`, :func:`dry_run`,
-:class:`RunResult`, :func:`generate_harness`, :func:`load_spec`,
+:class:`RunResult`, :func:`generate_harness`, :func:`bootstrap_harness`,
+:func:`load_spec`,
 :func:`validate_harness`, :func:`migrate_harness`, :class:`HarnessSpec`, :class:`Hive`,
 :class:`RunMetric`, :func:`record_run_metrics`, :class:`EvalSpec`,
 :func:`run_scorers`, :class:`EvalManifest`, :func:`run_eval`,
@@ -28,11 +29,12 @@ from typing import TYPE_CHECKING, Any
 
 __version__ = "1.4.0"
 
+from hiveloom import _compat
 from hiveloom.spec.schema import HarnessSpec
 
+_compat.install()
+
 if TYPE_CHECKING:
-    from hiveloom.eval_reports import build_eval_report, compare_evals  # noqa: F401
-    from hiveloom.eval_runner import EvalManifest, resume_eval, run_eval  # noqa: F401
     from hiveloom.evals import (  # noqa: F401
         DatasetLoader,
         EvalCase,
@@ -44,17 +46,20 @@ if TYPE_CHECKING:
         load_eval_spec,
         run_scorers,
     )
-    from hiveloom.execution import (  # noqa: F401
+    from hiveloom.evals.reports import build_eval_report, compare_evals  # noqa: F401
+    from hiveloom.evals.runner import EvalManifest, resume_eval, run_eval  # noqa: F401
+    from hiveloom.harness.bootstrap import bootstrap_harness  # noqa: F401
+    from hiveloom.harness.generate.generator import generate as generate_harness  # noqa: F401
+    from hiveloom.logging.hive import Hive  # noqa: F401
+    from hiveloom.logging.metrics import RunMetric, record_run_metrics  # noqa: F401
+    from hiveloom.models.capabilities import ModelProbeResult, probe_model  # noqa: F401
+    from hiveloom.runtime.execution import (  # noqa: F401
         RunExecutionEnvelope,
         StepExecutionRecord,
         VerificationSummary,
     )
-    from hiveloom.generate.generator import generate as generate_harness  # noqa: F401
-    from hiveloom.logging.hive import Hive  # noqa: F401
-    from hiveloom.loop.agent_loop import RunResult  # noqa: F401
-    from hiveloom.metrics import RunMetric, record_run_metrics  # noqa: F401
-    from hiveloom.models.capabilities import ModelProbeResult, probe_model  # noqa: F401
-    from hiveloom.runner import dry_run, run_harness  # noqa: F401
+    from hiveloom.runtime.loop.agent_loop import RunResult  # noqa: F401
+    from hiveloom.runtime.runner import dry_run, run_harness  # noqa: F401
     from hiveloom.serve import HarnessServer  # noqa: F401
     from hiveloom.spec.loader import load_spec, validate_harness  # noqa: F401
     from hiveloom.spec.migrate import migrate_harness  # noqa: F401
@@ -64,24 +69,25 @@ if TYPE_CHECKING:
     )
 
 _SDK = {
-    "run_harness": ("hiveloom.runner", "run_harness"),
-    "dry_run": ("hiveloom.runner", "dry_run"),
-    "RunResult": ("hiveloom.loop.agent_loop", "RunResult"),
-    "RunExecutionEnvelope": ("hiveloom.execution", "RunExecutionEnvelope"),
-    "StepExecutionRecord": ("hiveloom.execution", "StepExecutionRecord"),
+    "run_harness": ("hiveloom.runtime.runner", "run_harness"),
+    "dry_run": ("hiveloom.runtime.runner", "dry_run"),
+    "RunResult": ("hiveloom.runtime.loop.agent_loop", "RunResult"),
+    "RunExecutionEnvelope": ("hiveloom.runtime.execution", "RunExecutionEnvelope"),
+    "StepExecutionRecord": ("hiveloom.runtime.execution", "StepExecutionRecord"),
     "ToolEvidenceRecord": ("hiveloom.verify.base", "ToolEvidenceRecord"),
     "VerificationContext": ("hiveloom.verify.base", "VerificationContext"),
-    "VerificationSummary": ("hiveloom.execution", "VerificationSummary"),
+    "VerificationSummary": ("hiveloom.runtime.execution", "VerificationSummary"),
     "ModelProbeResult": ("hiveloom.models.capabilities", "ModelProbeResult"),
     "probe_model": ("hiveloom.models.capabilities", "probe_model"),
     # named generate_harness: plain `generate` would shadow the subpackage
-    "generate_harness": ("hiveloom.generate.generator", "generate"),
+    "generate_harness": ("hiveloom.harness.generate.generator", "generate"),
+    "bootstrap_harness": ("hiveloom.harness.bootstrap", "bootstrap_harness"),
     "load_spec": ("hiveloom.spec.loader", "load_spec"),
     "validate_harness": ("hiveloom.spec.loader", "validate_harness"),
     "migrate_harness": ("hiveloom.spec.migrate", "migrate_harness"),
     "Hive": ("hiveloom.logging.hive", "Hive"),
-    "RunMetric": ("hiveloom.metrics", "RunMetric"),
-    "record_run_metrics": ("hiveloom.metrics", "record_run_metrics"),
+    "RunMetric": ("hiveloom.logging.metrics", "RunMetric"),
+    "record_run_metrics": ("hiveloom.logging.metrics", "record_run_metrics"),
     "DatasetLoader": ("hiveloom.evals", "DatasetLoader"),
     "EvalCase": ("hiveloom.evals", "EvalCase"),
     "EvalSpec": ("hiveloom.evals", "EvalSpec"),
@@ -91,11 +97,11 @@ _SDK = {
     "ScoringResult": ("hiveloom.evals", "ScoringResult"),
     "load_eval_spec": ("hiveloom.evals", "load_eval_spec"),
     "run_scorers": ("hiveloom.evals", "run_scorers"),
-    "EvalManifest": ("hiveloom.eval_runner", "EvalManifest"),
-    "run_eval": ("hiveloom.eval_runner", "run_eval"),
-    "resume_eval": ("hiveloom.eval_runner", "resume_eval"),
-    "build_eval_report": ("hiveloom.eval_reports", "build_eval_report"),
-    "compare_evals": ("hiveloom.eval_reports", "compare_evals"),
+    "EvalManifest": ("hiveloom.evals.runner", "EvalManifest"),
+    "run_eval": ("hiveloom.evals.runner", "run_eval"),
+    "resume_eval": ("hiveloom.evals.runner", "resume_eval"),
+    "build_eval_report": ("hiveloom.evals.reports", "build_eval_report"),
+    "compare_evals": ("hiveloom.evals.reports", "compare_evals"),
     "HarnessServer": ("hiveloom.serve", "HarnessServer"),
     # Code-tool authoring surface: return a ToolResult carrying Artifacts to
     # hand structured output to the embedding caller.
@@ -113,6 +119,10 @@ def __getattr__(name: str) -> Any:
         value = getattr(importlib.import_module(module_name), attr)
         globals()[name] = value
         return value
+    if name in _compat.MOVED:
+        import importlib
+
+        return importlib.import_module(f"hiveloom.{name}")
     raise AttributeError(f"module 'hiveloom' has no attribute {name!r}")
 
 
