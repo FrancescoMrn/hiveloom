@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from hiveloom import cloud
+from hiveloom.cloud import link as cloud
 
 
 class _Response:

@@ -1,0 +1,43 @@
+"""Linked mode: pair a harness (``link``) or a whole project (``project``) with a server."""
+
+from hiveloom.cloud.link import (
+    AUTH_FILENAME,
+    CONFIG_RELPATH,
+    PROTOCOL_VERSION,
+    CloudError,
+    Link,
+    check_protocol,
+    clear_auth,
+    deploy_harness,
+    link_harness,
+    load_auth,
+    load_link,
+    pull,
+    push,
+    push_outcomes,
+    remote_status,
+    save_auth,
+    save_link,
+    sync,
+)
+
+__all__ = [
+    "AUTH_FILENAME",
+    "CONFIG_RELPATH",
+    "PROTOCOL_VERSION",
+    "CloudError",
+    "Link",
+    "check_protocol",
+    "clear_auth",
+    "deploy_harness",
+    "link_harness",
+    "load_auth",
+    "load_link",
+    "pull",
+    "push",
+    "push_outcomes",
+    "remote_status",
+    "save_auth",
+    "save_link",
+    "sync",
+]
