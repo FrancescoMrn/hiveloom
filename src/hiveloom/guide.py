@@ -9,14 +9,22 @@ them.
 
 Resolution prefers the packaged copy and falls back to the repository layout,
 so the command behaves identically in a checkout and in an install.
+
+Every heading of a topic is addressable. A *pointer* is ``<topic>#<anchor>``,
+where the anchor is the heading's GitHub-style slug, so the fragment of a link
+to the document (``docs/improving.md#autopilot``) and the pointer handed to an
+agent (``improving#autopilot``) name the same section.
 """
 
 from __future__ import annotations
 
+import difflib
+import re
 from pathlib import Path
+from typing import Any
 
 from hiveloom.errors import SpecError
-from hiveloom.skills import parse_frontmatter
+from hiveloom.runtime.skills import parse_frontmatter
 
 ENTRY_DOC = "AGENTS.md"
 COMPACT_DOC = "SKILL.md"
@@ -26,17 +34,27 @@ _SKILL_PREFIX = "hiveloom-"
 REFERENCE_TOPICS = (
     (
         "confinement",
-        "Product boundary: agent = model + harness, roles, guarantees, and limits.",
+        "What a harness confines: processes, network, outgoing data, evolution; and its limits.",
         "docs/task-confinement.md",
     ),
     (
+        "use-cases",
+        "Three worked examples: documents to records, a checked queue, a backend API.",
+        "docs/use-cases.md",
+    ),
+    (
+        "http-api",
+        "The backend API of `hiveloom serve`: runs, sessions, files, data, outcomes, projects.",
+        "docs/http-api.md",
+    ),
+    (
         "spec",
-        "Harness fields, builtins, playbooks, and enforced safety invariants.",
+        "Harness sections, builtins, stored results, notes, memory, playbooks, MCP servers.",
         "docs/spec.md",
     ),
     (
         "architecture",
-        "Runtime components, data flow, journal, Hive, and evolution.",
+        "For changing hiveloom itself: the package map, data flow, and design invariants.",
         "docs/architecture.md",
     ),
     (
@@ -46,7 +64,7 @@ REFERENCE_TOPICS = (
     ),
     (
         "extending",
-        "Extension packs, providers, MCP servers, hooks, skills, and SDK use.",
+        "Extension packs, providers, hooks, skills, trust, and SDK use.",
         "docs/extending.md",
     ),
     (
@@ -55,14 +73,9 @@ REFERENCE_TOPICS = (
         "docs/evaluating.md",
     ),
     (
-        "delegation",
-        "Handing a task to a fitter peer harness: modes, fitness, lineage, cost.",
-        "docs/delegation.md",
-    ),
-    (
-        "signal",
-        "Signal-driven evolution: locate, aim, assess, experiment; memory that learns.",
-        "docs/signal-driven-evolution.md",
+        "improving",
+        "Improving a harness: signal, evolve, the review queue, assess, memory, autopilot.",
+        "docs/improving.md",
     ),
     (
         "research",
@@ -81,13 +94,8 @@ REFERENCE_TOPICS = (
     ),
     (
         "deploying",
-        "Packaging, deployment topologies, trace collection, and gated evolution.",
-        "docs/deploying-and-evolving.md",
-    ),
-    (
-        "control-plane",
-        "Authenticated operational HTTP API and concurrency model.",
-        "docs/control-plane.md",
+        "Docker, HTTP and linked servers, and how a deployed harness keeps improving.",
+        "docs/deploying.md",
     ),
     (
         "sync-protocol",
@@ -95,6 +103,9 @@ REFERENCE_TOPICS = (
         "docs/sync-protocol.md",
     ),
 )
+
+#: Topic names of earlier releases, and where their content is now.
+TOPIC_ALIASES = {"signal": "improving"}
 
 
 def agent_docs_dir() -> Path:
@@ -150,6 +161,127 @@ def list_topics() -> list[dict[str, str]]:
 def read_topic(name: str) -> str:
     """Return the full markdown for one topic name (see :func:`list_topics`)."""
     topics = {t["name"]: t["path"] for t in list_topics()}
+    name = TOPIC_ALIASES.get(name, name)
     if name not in topics:
         raise SpecError(f"unknown guide topic '{name}' (available: {', '.join(topics)})")
     return (agent_docs_dir() / topics[name]).read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Sections: every heading of a topic is addressable as <topic>#<anchor>
+# --------------------------------------------------------------------------- #
+
+_HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_SLUG_DROP = re.compile(r"[^\w\- ]", re.UNICODE)
+
+
+def split_pointer(pointer: str) -> tuple[str, str | None]:
+    """``"improving#autopilot"`` -> ``("improving", "autopilot")``."""
+    topic, sep, anchor = pointer.partition("#")
+    anchor = anchor.strip().lstrip("#")
+    return topic.strip(), (anchor if sep and anchor else None)
+
+
+def slugify(title: str) -> str:
+    """The anchor GitHub gives a heading: lowercase, punctuation dropped, spaces to hyphens.
+
+    Matching GitHub exactly (hyphens are not collapsed) keeps one spelling for a
+    browser link and for a guide pointer.
+    """
+    text = _MD_LINK.sub(r"\1", title).strip().lower()
+    return _SLUG_DROP.sub("", text).replace(" ", "-")
+
+
+def _headings(markdown: str) -> list[tuple[int, int, str]]:
+    """``(line_index, level, title)`` per heading, ignoring front matter and code fences."""
+    lines = markdown.splitlines()
+    start = 0
+    if lines and lines[0].strip() == "---":  # a skill's YAML front matter
+        for index in range(1, len(lines)):
+            if lines[index].strip() == "---":
+                start = index + 1
+                break
+    found: list[tuple[int, int, str]] = []
+    fence: str | None = None
+    for index in range(start, len(lines)):
+        line = lines[index]
+        marker = _FENCE.match(line)
+        if marker:
+            token = marker.group(1)
+            if fence is None:
+                fence = token[0] * 3
+            elif token.startswith(fence):
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        heading = _HEADING.match(line)
+        if heading:
+            found.append((index, len(heading.group(1)), heading.group(2).strip()))
+    return found
+
+
+def outline(markdown: str) -> list[dict[str, Any]]:
+    """The addressable sections of a markdown document, in document order.
+
+    Each entry carries ``anchor``, ``title``, ``level`` (1-6), ``line``
+    (1-based) and ``lines`` (the section's length, subsections included). A
+    repeated heading gets GitHub's ``-1``, ``-2`` suffixes.
+    """
+    total = len(markdown.splitlines())
+    headings = _headings(markdown)
+    seen: dict[str, int] = {}
+    sections: list[dict[str, Any]] = []
+    for position, (line_index, level, title) in enumerate(headings):
+        base = slugify(title)
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        end = total
+        for later_index, later_level, _ in headings[position + 1 :]:
+            if later_level <= level:
+                end = later_index
+                break
+        sections.append(
+            {
+                "anchor": base if count == 0 else f"{base}-{count}",
+                "title": title,
+                "level": level,
+                "line": line_index + 1,
+                "lines": end - line_index,
+            }
+        )
+    return sections
+
+
+def list_sections(name: str) -> list[dict[str, Any]]:
+    """The sections of one topic (see :func:`outline`), each with its
+    ``pointer``: ``<topic>#<anchor>``."""
+    name = TOPIC_ALIASES.get(name, name)
+    return [
+        {"anchor": s["anchor"], "pointer": f"{name}#{s['anchor']}", **s}
+        for s in outline(read_topic(name))
+    ]
+
+
+def read_section(name: str, anchor: str) -> dict[str, Any]:
+    """One section of a topic: its heading through the line before the next
+    heading of the same or a higher level. Returns the section entry from
+    :func:`list_sections` plus ``markdown``."""
+    wanted = anchor.strip().lstrip("#").lower()
+    sections = list_sections(name)
+    for section in sections:
+        if section["anchor"] == wanted:
+            lines = read_topic(name).splitlines()
+            start = section["line"] - 1
+            body = "\n".join(lines[start : start + section["lines"]]).rstrip() + "\n"
+            return {**section, "markdown": body}
+    anchors = [section["anchor"] for section in sections]
+    close = [a for a in anchors if wanted and wanted in a][:3]
+    close = close or difflib.get_close_matches(wanted, anchors, n=3, cutoff=0.5)
+    hint = f" Did you mean: {', '.join(close)}?" if close else ""
+    raise SpecError(
+        f"guide topic '{name}' has no section '{wanted}'.{hint} "
+        f"List them with `hiveloom guide {name} --toc`."
+    )
