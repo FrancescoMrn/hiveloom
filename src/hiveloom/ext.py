@@ -1,6 +1,6 @@
 """The extension registry: how the catalog is assembled and extended.
 
-The catalog dicts in :mod:`hiveloom.catalog` describe what exists; this module
+The catalog dicts in :mod:`hiveloom.harness.catalog` describe what exists; this module
 owns how entries come to exist and how they are *built* at runtime. Builtins
 register their factories here at import time, and extensions register new
 entries through the same :class:`ExtensionAPI` — so an installed pack's tools,
@@ -39,8 +39,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from hiveloom import catalog, paths
+from hiveloom import paths
 from hiveloom.errors import CatalogError, HiveloomError, SpecError
+from hiveloom.harness import catalog
 from hiveloom.models.reasoning import (
     ANTHROPIC_REASONING_STYLE,
     DEFAULT_REASONING_STYLE,
@@ -76,7 +77,7 @@ class BuildContext:
     # directory lives outside the harness — masking still applies there.
     trace_root: Path | None = None
     # Every absolute path holding runtime-private state, from
-    # `hiveloom.private.runtime_private_paths`. File-tool factories refuse this
+    # `hiveloom.runtime.safety.private.runtime_private_paths`. File-tool factories refuse this
     # set and process-spawning factories mask it rather than each keeping their
     # own idea of private state.
     private_paths: list[Path] = field(default_factory=list)
@@ -170,6 +171,9 @@ class _Registry:
     # harness is forked. A long-lived workbench loads both folders into one
     # registry, so executing the copy twice would collide with itself.
     loaded_file_digests: set[str] = field(default_factory=set)
+    # What each extension file registered, as (kind, name), and its digest: what
+    # a server has to take back to load another version of the same file.
+    by_file: dict[str, tuple[str, list[tuple[str, str]]]] = field(default_factory=dict)
     env_loaded: bool = False
 
 
@@ -322,7 +326,7 @@ class ExtensionAPI:
         (e.g. an org-wide audit pack). Per-harness handlers belong in the
         spec's ``hooks:`` section instead.
         """
-        from hiveloom.events import EVENTS
+        from hiveloom.runtime.events import EVENTS
 
         if event not in EVENTS:
             raise ExtensionError(f"unknown event '{event}' (valid: {', '.join(EVENTS)})")
@@ -643,7 +647,7 @@ def ensure_environment_loaded() -> None:
             _registry.errors.append({"source": source, "error": f"{type(exc).__name__}: {exc}"})
     ext_dir = paths.user_extensions_dir()
     if ext_dir.is_dir():
-        from hiveloom import trust
+        from hiveloom.runtime.safety import trust
 
         for py_file in sorted(ext_dir.glob("*.py")):
             source = f"user:{py_file.name}"
@@ -697,8 +701,45 @@ def _load_extension_file(file_path: Path, source: str) -> None:
     factory = getattr(module, "hiveloom_extension", None)
     if factory is None:
         raise ExtensionError(f"{file_path} has no hiveloom_extension(hive) function")
-    _run_extension(factory, source, dedupe_key=key)
+    before = len(_registry.registrations)
+    try:
+        _run_extension(factory, source, dedupe_key=key)
+    finally:
+        added = [(r["kind"], r["name"]) for r in _registry.registrations[before:]]
+        _registry.by_file[key] = (digest, added)
     _registry.loaded_file_digests.add(digest)
+
+
+def unload_harness_extensions(base: str | Path) -> None:
+    """Take back what the extension files inside ``base`` registered.
+
+    Names are registered once per process, so a long-lived server has to drop a
+    harness's old version before its new one can register them again. Installed
+    packs and other folders' extensions stay.
+    """
+    root = Path(base).resolve()
+    for key in [k for k in _registry.by_file if root in Path(k.removeprefix("file:")).parents]:
+        digest, added = _registry.by_file.pop(key)
+        for kind, name in added:
+            if kind in catalog.CATALOGS:
+                catalog.CATALOGS[kind].pop(name, None)
+                _registry.factories[kind].pop(name, None)
+            elif kind == "providers":
+                _registry.providers.pop(name, None)
+                _registry.provider_meta.pop(name, None)
+            elif kind == "models":
+                _registry.models.pop(name, None)
+            elif kind == "blueprints":
+                _registry.blueprints.pop(name, None)
+            elif kind == "ambient_hooks":
+                _registry.ambient_hooks[:] = [
+                    hook for hook in _registry.ambient_hooks if f"{hook[0]}:{hook[1]}" != name
+                ]
+        _registry.registrations[:] = [
+            r for r in _registry.registrations if (r["kind"], r["name"]) not in added
+        ]
+        _registry.loaded_sources.discard(key)
+        _registry.loaded_file_digests.discard(digest)
 
 
 def _run_extension(factory: Callable[[ExtensionAPI], None], source: str,
@@ -736,18 +777,27 @@ def _iter_entry_points():
 # routed through one of those should carry its rates in ~/.hiveloom/models.yaml
 # rather than inherit these.
 #
-# Prices and lifecycle checked 2026-10-04 against
+# Lifecycle checked 2026-12-23 against
 # https://platform.claude.com/docs/en/about-claude/model-deprecations: every
 # id below is still Active, so none may be dropped from this closed catalog.
+# Prices checked the same day against
+# https://platform.claude.com/docs/en/about-claude/pricing. Haiku 5.5 has a
+# second rate card, (0.50, 2.50), for prompts over 100,000 tokens; the table
+# holds the one for shorter prompts, so a longer prompt is under-counted.
 #
 # Listed in the order a picker offers them — the recommended model first —
-# which is also what a workbench with no default model falls back to.
+# which is also what a workbench with no default model falls back to. Opus 5.5
+# stays first: Opus 5.6 needs 30-day data retention, so an organization without
+# it would get an error from the default.
 _CLAUDE_MODELS: dict[str, tuple[float, float]] = {
     "claude-opus-5-5": (4.00, 20.00),
     "claude-sonnet-5-5": (2.00, 10.00),
     "claude-haiku-4-5": (1.00, 5.00),
-    "claude-fable-5-1": (10.00, 50.00),
-    "claude-mythos-5-1": (10.00, 50.00),
+    "claude-opus-5-6": (4.00, 20.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-fable-5-2": (8.00, 40.00),
+    "claude-mythos-5-2": (8.00, 40.00),
     # Sonnet 5 launched at introductory (2.00, 10.00) pricing; Anthropic later
     # made that the standard rate and cancelled the scheduled 2026-09-01
     # increase to (3.00, 15.00) — see the note on
@@ -758,6 +808,8 @@ _CLAUDE_MODELS: dict[str, tuple[float, float]] = {
     "claude-opus-4-8": (5.00, 25.00),
     "claude-opus-4-7": (5.00, 25.00),
     "claude-opus-4-6": (5.00, 25.00),
+    "claude-fable-5-1": (10.00, 50.00),
+    "claude-mythos-5-1": (10.00, 50.00),
     "claude-fable-5": (10.00, 50.00),
     "claude-mythos-5": (10.00, 50.00),
 }
@@ -765,7 +817,7 @@ _CLAUDE_MODELS: dict[str, tuple[float, float]] = {
 # Project Glasswing only. Registered because `models/claude.py` handles their
 # API surface, so leaving them out would reject a model the runtime can drive
 # for anyone who has access — but not offered, since most accounts do not.
-_CLAUDE_RESTRICTED = frozenset({"claude-mythos-5", "claude-mythos-5-1"})
+_CLAUDE_RESTRICTED = frozenset({"claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2"})
 
 # Documented 128K output ceilings (every model here except Haiku 4.5, whose
 # ceiling is left undeclared rather than guessed). A declared ceiling is what
@@ -787,8 +839,8 @@ _CLAUDE_THINKS_BY_DEFAULT = (
     "claude-haiku-5",
 )
 
-# Superseded within their own line (Sonnet 5.5, Opus 5.5, Fable 5.1, Mythos
-# 5.1). Kept valid and priced above; hidden from pickers.
+# Superseded within their own line (Sonnet 5.5, Opus 5.5, Fable 5.2, Mythos
+# 5.2). Kept valid and priced above; hidden from pickers.
 _CLAUDE_LEGACY = frozenset(
     {
         "claude-sonnet-5",
@@ -798,7 +850,9 @@ _CLAUDE_LEGACY = frozenset(
         "claude-opus-4-7",
         "claude-opus-4-6",
         "claude-fable-5",
+        "claude-fable-5-1",
         "claude-mythos-5",
+        "claude-mythos-5-1",
     }
 )
 
@@ -808,7 +862,7 @@ def _env_file_values(base: Path | None) -> dict[str, str]:
 
     ``load_dotenv`` would adopt the first harness's credentials into the
     process for every harness built after it — and one process now hosts many
-    harnesses (``hiveloom mcp serve --registered``, the workbench), so the
+    harnesses (``hiveloom serve`` on a project, the workbench), so the
     second harness would silently run on the first one's key. Reading the file
     and handing the value straight to the provider keeps each harness's
     credential its own.
@@ -825,23 +879,48 @@ def _env_file_values(base: Path | None) -> dict[str, str]:
     return {key: value for key, value in dotenv_values(env_file).items() if value}
 
 
-def _claude_factory(ctx: BuildContext) -> Any:
-    """Build the Claude provider, reading a harness-local .env if present.
+def resolve_llm_proxy(base: Path | None = None) -> tuple[str, str] | None:
+    """Return ``(proxy_base_url, proxy_token)`` when a managed LLM proxy is configured.
 
-    Precedence is unchanged: the process environment wins over the harness
-    ``.env``. What changed is that the ``.env`` is *read*, not *loaded* — see
-    :func:`_env_file_values`.
+    Lets whoever hosts a harness route any builtin provider through a metering
+    gateway using a short-lived per-run token, without placing raw provider master
+    keys inside the container or mutating ``harness.yaml``.
     """
-    api_key = os.environ.get("ANTHROPIC_API_KEY") or _env_file_values(ctx.base).get(
-        "ANTHROPIC_API_KEY"
-    )
+    file_env = _env_file_values(base)
+    proxy_url = (
+        os.environ.get("HIVELOOM_LLM_PROXY_URL") or file_env.get("HIVELOOM_LLM_PROXY_URL") or ""
+    ).strip()
+    if not proxy_url:
+        return None
+    proxy_token = (
+        os.environ.get("HIVELOOM_LLM_PROXY_TOKEN")
+        or file_env.get("HIVELOOM_LLM_PROXY_TOKEN")
+        or ""
+    ).strip()
+    if not proxy_token:
+        raise SpecError(
+            "HIVELOOM_LLM_PROXY_URL is set, but HIVELOOM_LLM_PROXY_TOKEN is missing."
+        )
+    return proxy_url.rstrip("/"), proxy_token
+
+
+def _claude_factory(ctx: BuildContext) -> Any:
+    """Build the Claude provider, reading a harness-local .env or managed proxy."""
+    from hiveloom.models.claude import ClaudeProvider
+
+    proxy = resolve_llm_proxy(ctx.base)
+    if proxy is not None:
+        proxy_url, proxy_token = proxy
+        return ClaudeProvider(api_key=proxy_token, base_url=f"{proxy_url}/anthropic")
+
+    file_env = _env_file_values(ctx.base)
+    api_key = os.environ.get("ANTHROPIC_API_KEY") or file_env.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise SpecError(
             "ANTHROPIC_API_KEY is not set. Add it to the harness .env or the environment."
         )
-    from hiveloom.models.claude import ClaudeProvider
-
-    return ClaudeProvider(api_key=api_key)
+    base_url = os.environ.get("ANTHROPIC_BASE_URL") or file_env.get("ANTHROPIC_BASE_URL")
+    return ClaudeProvider(api_key=api_key, base_url=base_url)
 
 
 # Every other lab hiveloom ships with speaks the OpenAI chat-completions API,
@@ -1251,6 +1330,23 @@ def _openai_compat_factory(
     *, stream: bool = True
 ) -> ProviderFactory:
     def factory(ctx: BuildContext) -> Any:
+        from hiveloom.models.openai_compat import OpenAICompatProvider
+
+        options: dict[str, Any] = {
+            "reasoning_style": _registry.provider_meta[name].reasoning_style,
+        }
+        if timeout is not None:
+            options["timeout"] = timeout
+        if not stream:
+            options["stream"] = False
+
+        proxy = resolve_llm_proxy(ctx.base)
+        if proxy is not None:
+            proxy_url, proxy_token = proxy
+            return OpenAICompatProvider(
+                f"{proxy_url}/openai/{name}", api_key=proxy_token, **options
+            )
+
         # Same precedence as before (process environment first), same
         # no-mutation rule as `_claude_factory`: one process serving several
         # harnesses must not hand harness B the key it found in harness A.
@@ -1261,16 +1357,6 @@ def _openai_compat_factory(
             raise SpecError(
                 f"{api_key_env} is not set (required by this provider's models.yaml entry)."
             )
-        from hiveloom.models.openai_compat import OpenAICompatProvider
-
-        # Resolve at build time so provider-file overrides apply to builtins.
-        options: dict[str, Any] = {
-            "reasoning_style": _registry.provider_meta[name].reasoning_style,
-        }
-        if timeout is not None:
-            options["timeout"] = timeout
-        if not stream:
-            options["stream"] = False
         return OpenAICompatProvider(base_url, api_key=api_key, **options)
 
     return factory

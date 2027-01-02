@@ -8,8 +8,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from hiveloom import construct, runner
-from hiveloom.loop.agent_loop import AgentLoop
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider
 from hiveloom.models.openai_compat import (
     normalize_openai_response,
@@ -22,6 +21,8 @@ from hiveloom.models.provider import (
     ToolCall,
     Usage,
 )
+from hiveloom.runtime import runner
+from hiveloom.runtime.loop.agent_loop import AgentLoop
 
 
 def _openai_response(**overrides) -> dict:

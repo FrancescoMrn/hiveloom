@@ -7,17 +7,19 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 
-from hiveloom import construct, runner
+from hiveloom.harness import construct
 from hiveloom.logging.hive import Hive
 from hiveloom.logging.journal import read_events
-from hiveloom.loop.control import RunControl
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
 from hiveloom.models.provider import ModelConfig
 from hiveloom.models.router import ModelRouter, portable_messages
+from hiveloom.runtime import runner
+from hiveloom.runtime.loop.control import RunControl
 from hiveloom.spec.loader import load_spec
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 
 _VALID_SUMMARY = json.dumps(
     {"title": "Fox", "summary": "A fox jumps a dog.", "key_points": ["fox", "dog"]}

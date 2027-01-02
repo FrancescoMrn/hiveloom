@@ -393,11 +393,26 @@ class OpenAICompatProvider(ModelProvider):
         for attempt in range(_MAX_RETRIES + 1):
             try:
                 with urlrequest.urlopen(request, timeout=self._timeout) as resp:  # noqa: S310
+                    # A response-like object without headers (a custom opener,
+                    # a test double) simply carries no billed-cost header.
+                    resp_headers = getattr(resp, "headers", None)
+                    hdr_cost = (
+                        resp_headers.get("X-Hiveloom-Billed-Usd")
+                        if resp_headers is not None
+                        else None
+                    )
                     body = (
                         _read_stream(resp)
                         if payload.get("stream")
                         else _decode_body(resp.read())
                     )
+                    if hdr_cost is not None and isinstance(body, dict):
+                        try:
+                            parsed_hdr_cost = float(hdr_cost)
+                            if parsed_hdr_cost >= 0.0:
+                                body["_hiveloom_billed_usd"] = parsed_hdr_cost
+                        except (ValueError, TypeError):
+                            pass
                 embedded = _embedded_error(body)
                 if embedded is None:
                     return body
@@ -683,6 +698,10 @@ def normalize_openai_response(
         billed_currency = str(raw_currency).upper()
         if billed_currency == "USD":
             billed_cost_usd = billed_cost
+    elif isinstance(data.get("_hiveloom_billed_usd"), (int, float)):
+        billed_cost = float(data["_hiveloom_billed_usd"])
+        billed_currency = "USD"
+        billed_cost_usd = billed_cost
     # Provenance, like reasoning: worth recording, never worth losing a turn
     # over. These are scalar routing fields, so clamping each one keeps the
     # payload under the bound no matter what a misbehaving provider returns —

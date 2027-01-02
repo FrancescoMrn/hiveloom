@@ -8,9 +8,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from typer.testing import CliRunner
 
-from hiveloom import construct, ext
+from hiveloom import ext
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode, SpecError
+from hiveloom.harness import construct
 from hiveloom.models.capabilities import probe_model, require_compatible_probe
 from hiveloom.models.fake import FakeModelProvider, text_response
 from hiveloom.models.provider import ModelResponse, ToolCall, Usage

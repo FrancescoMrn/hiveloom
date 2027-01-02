@@ -36,17 +36,45 @@ _BASE_DELAY = 1.0
 _CACHE_CONTROL = {"type": "ephemeral"}
 
 # Models whose API surface rejects sampling parameters: Opus 4.7 onward,
-# Sonnet 5, and the Fable/Mythos tier return 400 for a non-default
+# Sonnet 5, Haiku 5.5 and the Fable/Mythos tier return 400 for a non-default
 # `temperature` (the spec default of 0.0 is non-default to the API). These are
-# prefixes, so Opus 5.5, Sonnet 5.5, Fable 5.1 and Mythos 5.1 are covered.
+# prefixes, so Opus 5.6, Sonnet 5.6, Fable 5.1 and Mythos 5.1 are covered.
 _NO_SAMPLING_PREFIXES = (
     "claude-opus-4-7",
     "claude-opus-4-8",
     "claude-opus-5",
     "claude-sonnet-5",
+    "claude-haiku-5",
     "claude-fable-5",
     "claude-mythos",
 )
+
+# Models that tie each thinking block to the exact conversation before it: the
+# system prompt, the tool list and every earlier message. Replaying a block
+# after any of those changed is a 400 on Opus 5.6 and Sonnet 5.6 for every
+# account, and on the others for some. A harness changes them on purpose:
+# `sequential_steps` narrows the tools per step, and the context manager
+# compacts old turns. So a request that replays thinking asks the API to drop
+# the blocks that no longer match instead of rejecting the run. Blocks that
+# still match are kept, so an unchanged conversation loses nothing.
+_HISTORY_CHECK_PREFIXES = (
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+    "claude-haiku-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+)
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+
+# anthropic 2.x sends API version 2026-10-21, which refuses sampling parameters
+# on every model, including the older ones that honour them. A request that
+# carries one is sent under the previous version, where they still work.
+_SAMPLING_KEYS = ("temperature", "top_p", "top_k")
+_SAMPLING_API_VERSION = "2023-06-01"
 
 # Substrings that identify a BadRequestError as a context-window overflow.
 _OVERFLOW_MARKERS = ("prompt is too long", "context window", "maximum context")
@@ -79,14 +107,59 @@ def _with_cache_breakpoint(messages: list[Message]) -> list[Message]:
     return [*messages[:-1], last]
 
 
+def _replays_thinking(messages: list[Message]) -> bool:
+    return any(
+        isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking")
+        for message in messages
+        if message.get("role") == "assistant" and isinstance(message.get("content"), list)
+        for block in message["content"]
+    )
+
+
+def _drop_stale_thinking(
+    model_id: str, thinking: Any, messages: list[Message]
+) -> dict[str, Any] | None:
+    """The ``thinking`` field that survives an edited history, or ``None``.
+
+    ``None`` leaves the request as it is: the model does not run the check,
+    nothing is replayed, or the caller chose a mode or a binding of their own
+    (the API accepts a binding only with adaptive thinking).
+    """
+    if not model_id.startswith(_HISTORY_CHECK_PREFIXES) or not _replays_thinking(messages):
+        return None
+    current = {"type": "adaptive"} if thinking is None else thinking
+    if not isinstance(current, dict) or current.get("type") != "adaptive":
+        return None
+    if "block_binding" in current:
+        return None
+    return {**current, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+
+
 class ClaudeProvider(ModelProvider):
     """Runs the harness model via the official ``anthropic`` SDK."""
 
-    def __init__(self, api_key: str | None = None, *, sleep=time.sleep):
+    # Class-level default so an instance built without ``__init__`` (a subclass
+    # with its own constructor, or ``__new__`` in a test) still takes the plain
+    # ``messages.create`` path instead of crashing on a missing attribute.
+    _base_url: str | None = None
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+        sleep=time.sleep,
+    ):
         import anthropic  # imported lazily so tests never need the SDK/key
 
         self._anthropic = anthropic
-        self._client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        self._base_url = base_url
+        client_kwargs: dict[str, Any] = {}
+        if api_key:
+            client_kwargs["api_key"] = api_key
+        if base_url:
+            client_kwargs["base_url"] = base_url
+        self._client = anthropic.Anthropic(**client_kwargs)
         self._sleep = sleep
 
     def complete(
@@ -127,7 +200,19 @@ class ClaudeProvider(ModelProvider):
             }
         if send_temperature:
             body["temperature"] = config.temperature
-        extra = {"extra_body": body} if body else {}
+        reasoning_sent = {key: body[key] for key in ("thinking", "output_config") if key in body}
+        extra: dict[str, Any] = {}
+        headers: dict[str, str] = {}
+        bound_thinking = _drop_stale_thinking(config.id, body.get("thinking"), messages)
+        if bound_thinking is not None:
+            body = {**body, "thinking": bound_thinking}
+            headers["anthropic-beta"] = _THINKING_BINDING_BETA
+        if any(key in body for key in _SAMPLING_KEYS):
+            headers["anthropic-version"] = _SAMPLING_API_VERSION
+        if body:
+            extra["extra_body"] = body
+        if headers:
+            extra["extra_headers"] = headers
         raw = self._call_with_backoff(
             model=config.id,
             max_tokens=config.max_tokens,
@@ -137,9 +222,7 @@ class ClaudeProvider(ModelProvider):
             tools=tools_param,
         )
         response = self._normalize(raw)
-        response.reasoning_sent = {
-            key: body[key] for key in ("thinking", "output_config") if key in body
-        }
+        response.reasoning_sent = reasoning_sent
         return response
 
     def count_tokens(
@@ -177,6 +260,18 @@ class ClaudeProvider(ModelProvider):
         for attempt in range(_MAX_RETRIES + 1):
             try:
                 params = {k: v for k, v in kwargs.items() if v not in (None, "")}
+                if self._base_url and hasattr(self._client.messages, "with_raw_response"):
+                    raw_http = self._client.messages.with_raw_response.create(**params)
+                    parsed = raw_http.parse()
+                    hdr_cost = raw_http.headers.get("x-hiveloom-billed-usd")
+                    if hdr_cost is not None:
+                        try:
+                            val = float(hdr_cost)
+                            if val >= 0.0:
+                                object.__setattr__(parsed, "_hiveloom_billed_usd", val)
+                        except (ValueError, TypeError, AttributeError):
+                            pass
+                    return parsed
                 return self._client.messages.create(**params)
             except retriable as exc:  # type: ignore[misc]
                 last_exc = exc
@@ -227,6 +322,7 @@ class ClaudeProvider(ModelProvider):
             cache_read_tokens=getattr(raw.usage, "cache_read_input_tokens", 0) or 0,
             cache_write_tokens=getattr(raw.usage, "cache_creation_input_tokens", 0) or 0,
         )
+        billed_usd = getattr(raw, "_hiveloom_billed_usd", None)
         return ModelResponse(
             text="".join(text_parts),
             tool_calls=tool_calls,
@@ -235,4 +331,7 @@ class ClaudeProvider(ModelProvider):
             content_blocks=content_blocks,
             model=str(getattr(raw, "model", "") or ""),
             provider_request_id=str(getattr(raw, "id", "") or ""),
+            billed_cost=float(billed_usd) if isinstance(billed_usd, (int, float)) else None,
+            billed_currency="USD" if isinstance(billed_usd, (int, float)) else "",
+            billed_cost_usd=float(billed_usd) if isinstance(billed_usd, (int, float)) else None,
         )

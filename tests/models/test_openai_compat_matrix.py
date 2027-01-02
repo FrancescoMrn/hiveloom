@@ -15,7 +15,6 @@ from urllib import error as urlerror
 
 import pytest
 
-from hiveloom.loop.agent_loop import AgentLoop
 from hiveloom.models.openai_compat import (
     OpenAICompatProvider,
     _normalize,
@@ -28,6 +27,7 @@ from hiveloom.models.provider import (
     ProviderError,
     ProviderUnreachable,
 )
+from hiveloom.runtime.loop.agent_loop import AgentLoop
 
 # --------------------------------------------------------------------------- #
 # Per-server response-shape fixtures
@@ -891,7 +891,8 @@ def test_the_loop_refuses_a_tool_call_the_cap_cut_off(harness_dir, monkeypatch):
     """End to end: the Quality Lab case, a file_write whose content never arrived."""
     import json as _json
 
-    from hiveloom import construct, runner
+    from hiveloom.harness import construct
+    from hiveloom.runtime import runner
 
     construct.set_field(harness_dir, "loop.require_verification", "false")
     construct.set_field(harness_dir, "model.max_tokens", "64")

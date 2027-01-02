@@ -79,7 +79,7 @@ def main() -> int:
     )
     results["tool_call_completion"] = tool_turn.model_dump()
 
-    from hiveloom.loop.agent_loop import AgentLoop
+    from hiveloom.runtime.loop.agent_loop import AgentLoop
 
     history = [
         {"role": "user", "content": "What's the weather in Rome?"},

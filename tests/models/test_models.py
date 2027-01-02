@@ -34,6 +34,15 @@ def test_estimated_cost_prices_cache_traffic():
     assert write_cost == pytest.approx(1.25)
 
 
+@pytest.mark.parametrize(
+    ("model_id", "usd_per_mtok"),
+    [("claude-opus-5-6", 0.20), ("claude-sonnet-5-6", 0.10), ("claude-haiku-5-5", 0.01)],
+)
+def test_cache_reads_are_priced_at_each_models_own_rate(model_id, usd_per_mtok):
+    cost = FakeModelProvider([]).estimated_cost(Usage(cache_read_tokens=1_000_000), model_id)
+    assert cost == pytest.approx(usd_per_mtok)
+
+
 def test_estimated_cost_unknown_model_falls_back():
     provider = FakeModelProvider([])
     cost = provider.estimated_cost(Usage(input_tokens=1_000_000, output_tokens=0), "who-knows")
@@ -133,6 +142,8 @@ def test_the_current_claude_generation_is_offered():
         m.id for m in ext.models_for_provider("claude") if not (m.legacy or m.restricted)
     }
     assert {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"} <= current
+    assert {"claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"} <= current
+    assert "claude-fable-5-2" in current and "claude-fable-5-1" not in current
     assert "claude-opus-5" not in current
     # Project Glasswing only: valid for those with access, offered to nobody.
     assert not any(mid.startswith("claude-mythos") for mid in current)

@@ -17,8 +17,9 @@ from typing import Any
 
 import pytest
 
-from hiveloom import construct, ext, runner
+from hiveloom import ext
 from hiveloom.cli import app
+from hiveloom.harness import construct
 from hiveloom.models.fake import FakeModelProvider, text_response
 from hiveloom.models.openai_compat import OpenAICompatProvider, normalize_openai_response
 from hiveloom.models.provider import ModelConfig, ModelResponse, Usage
@@ -27,6 +28,7 @@ from hiveloom.models.reasoning import (
     claude_reasoning_fields,
     openai_compat_reasoning_fields,
 )
+from hiveloom.runtime import runner
 from hiveloom.spec.loader import spec_warnings, validate_harness
 from hiveloom.spec.schema import ALWAYS_FROZEN
 from hiveloom.spec.schema import ModelConfig as SpecModelConfig
@@ -287,7 +289,13 @@ def test_claude_none_turns_thinking_off_where_the_model_allows_it():
     assert claude_reasoning_fields("claude-haiku-4-5", "none") == {"thinking": {"type": "disabled"}}
 
 
-@pytest.mark.parametrize("model_id", ["claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1"])
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6",
+        "claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5-2", "claude-mythos-5-2",
+    ],
+)
 def test_claude_models_that_cannot_stop_thinking_say_so(model_id):
     with pytest.raises(ReasoningUnsupportedError, match="cannot turn thinking off"):
         claude_reasoning_fields(model_id, "none")

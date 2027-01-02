@@ -70,7 +70,13 @@ def openai_compat_reasoning_fields(style: str, level: str) -> dict[str, Any]:
 # thinking plus effort; a model that turns out not to take them fails at the API.
 _CLAUDE_NO_EFFORT_PREFIXES = ("claude-haiku-4-5", "claude-sonnet-4-5")
 # Thinking is always on: the API rejects any way of turning it off.
-_CLAUDE_ALWAYS_THINKING_PREFIXES = ("claude-opus-5-5", "claude-fable-5", "claude-mythos")
+_CLAUDE_ALWAYS_THINKING_PREFIXES = (
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-fable-5",
+    "claude-mythos",
+)
 # Sonnet 5.5 rejects `disabled`; `between_tools` is its off switch.
 _CLAUDE_BETWEEN_TOOLS_PREFIXES = ("claude-sonnet-5-5",)
 

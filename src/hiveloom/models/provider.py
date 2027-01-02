@@ -276,6 +276,18 @@ _FALLBACK_PRICE: tuple[float, float] = (1.00, 5.00)
 # not worth carrying in the registry yet.
 _CACHE_READ_MULTIPLIER = 0.1
 _CACHE_WRITE_MULTIPLIER = 1.25
+# Claude models whose cache reads cost less than the standard 0.1x, checked
+# 2026-12-23 against https://platform.claude.com/docs/en/about-claude/pricing.
+_CACHE_READ_MULTIPLIER_BY_MODEL: dict[str, float] = {
+    "claude-opus-5-5": 0.05,
+    "claude-opus-5-6": 0.05,
+    "claude-sonnet-5-5": 0.05,
+    "claude-sonnet-5-6": 0.05,
+    "claude-fable-5-1": 0.025,
+    "claude-mythos-5-1": 0.025,
+    "claude-fable-5-2": 0.025,
+    "claude-mythos-5-2": 0.025,
+}
 
 
 def estimate_tokens(text: str) -> int:
@@ -466,7 +478,8 @@ class ModelProvider(ABC):
         in_price, out_price = ext.model_pricing(model_id, provider=provider) or _FALLBACK_PRICE
         weighted_input = (
             usage.input_tokens
-            + usage.cache_read_tokens * _CACHE_READ_MULTIPLIER
+            + usage.cache_read_tokens
+            * _CACHE_READ_MULTIPLIER_BY_MODEL.get(model_id, _CACHE_READ_MULTIPLIER)
             + usage.cache_write_tokens * _CACHE_WRITE_MULTIPLIER
         )
         return (weighted_input / 1_000_000) * in_price + (

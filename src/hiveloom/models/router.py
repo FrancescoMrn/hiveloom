@@ -6,10 +6,10 @@ in it. Three things can move the executor:
 * a **playbook** that declares its own ``model:`` — profile cheaply, decide
   expensively, with the choice written down in the YAML and therefore inside
   the harness version hash;
-* an **operator**, through :class:`~hiveloom.loop.control.RunControl`, consumed
+* an **operator**, through :class:`~hiveloom.runtime.loop.control.RunControl`, consumed
   at the loop's next turn boundary like a stop or a steer;
 * nothing else. Automatic escalation on runtime signals is deliberately not
-  here — see ``docs/roadmap.md``.
+  here.
 
 The router owns two things the loop should not have to: which
 :class:`ModelConfig` is current, and which provider instance serves it.
