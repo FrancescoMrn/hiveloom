@@ -52,7 +52,7 @@ def _hl(args: list[str], *, cwd: Path, env: dict[str, str], ok_codes=(0, 1)) -> 
 
 def _by_kind(harness: Path, manifest: dict) -> dict[str, dict[str, int]]:
     """Pass counts per case kind, from an eval manifest on disk."""
-    from hiveloom.eval_runner import case_key_for, load_eval_manifest
+    from hiveloom.evals.runner import case_key_for, load_eval_manifest
 
     kinds = {case_key_for(c["id"]): c["expected"]["kind"]
              for c in json.loads((harness / "data" / "test_cases.json").read_text())}

@@ -5,7 +5,7 @@ experiments that an engine measures, fix more planted defects than
 `evolve --experiment` with the same model and rounds, without promoting more
 changes that fix nothing?
 
-This is the M0 go/no-go of the [autoresearch design](../../docs/design/autoresearch.md):
+This is the M0 go/no-go of the [autoresearch design](https://github.com/FrancescoMrn/hiveloom/blob/v1.4.0/docs/design/autoresearch.md):
 **go** if the research arm fixes ≥ 1.5× the defects at a false-promotion rate
 no higher than evolve's.
 
@@ -99,7 +99,7 @@ is then scored on 40 fresh cases against five properties:
 uv run python evals/research-bakeoff/scripts/autonomy.py --model openrouter/openai/gpt-5-mini --repeat 2
 ```
 
-`tests/test_research_autonomy.py` checks the same properties offline against a
+`tests/evolve/research/test_research_autonomy.py` checks the same properties offline against a
 saboteur director and a wanderer.
 
 ## Status

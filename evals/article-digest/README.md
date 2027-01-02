@@ -23,7 +23,8 @@ room for fabrication and drift — the failure mode strong models can still hit.
 
 ## Arms
 
-4 arms × 10 URLs × 2 epochs = 80 runs. Both raw and harness arms run through
+4 arms × 10 URLs × 2 epochs = 80 runs. The committed `RESULTS.md` holds a smaller
+sweep, 5 runs per arm. Both raw and harness arms run through
 hiveloom with the **same prompt, tool (`fetch_clean`), guardrails, and loop
 policy**; the raw arms have the validators removed and
 `loop.require_verification false`. The measured delta is therefore
@@ -49,8 +50,7 @@ blogs, personal blogs. Excluded: reference-doc pages (not digest-shaped),
 (the harness validator's own pure `check` function), with one markdown fence
 layer stripped for all arms. Success requires all checks; hallucination rate
 = runs with ≥2 quotes not found on the live page. Costs come from hiveloom's
-accounting (prompt caching included; Opus 5 $5/$25, Sonnet 5 intro $2/$10 per
-Mtok — see `~/.hiveloom/models.yaml`; the intro rate expires 2026-08-31).
+accounting (prompt caching included; Opus 5 $5/$25, Sonnet 5 $2/$10 per Mtok).
 
 ## Setup and run
 
@@ -75,8 +75,8 @@ is billed as output tokens).
   this branch): omit `temperature` for models that reject sampling params
   (Opus 4.7+, Sonnet 5, Fable/Mythos), and preserve thinking blocks in
   `content_blocks` so multi-turn tool loops replay validly.
-- `claude-opus-5` and the Sonnet 5 intro price are registered in
-  `~/.hiveloom/models.yaml` (the builtin catalog predates Opus 5).
+- Both models are now in the builtin `claude` catalog, so no `models.yaml`
+  entry is needed.
 - The raw arms keep the `strip_json_fence` hook (it is cosmetic and the
   scorer strips a fence layer for all arms anyway).
 - 10 URLs × 2 epochs is a smoke-scale experiment: expect wide confidence

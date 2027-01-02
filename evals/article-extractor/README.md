@@ -5,6 +5,14 @@ fraction of the cost? This benchmark tests hiveloom's core thesis on the
 `article-extractor` task (URL → strict JSON metadata), built on
 [inspect_ai](https://inspect.aisi.org.uk/).
 
+Results are in [RESULTS.md](RESULTS.md):
+
+![Task success by model, with and without the harness](../../docs/assets/01-task-success.png)
+
+![Hallucination rate, with and without the harness](../../docs/assets/02-hallucination.png)
+
+![Cost per successful extraction](../../docs/assets/03-cost-per-success.png)
+
 ## Arms
 
 Each model runs raw (same system prompt + same `fetch_clean` tool, no

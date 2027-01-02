@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CANONICAL=../../harnesses/article-extractor
+CANONICAL=../../tests/fixtures/harnesses/article-extractor
 HIVELOOM="${HIVELOOM_BIN:-../../.venv/bin/hiveloom}"
 # Opus 5 / Sonnet 5 run adaptive thinking by default and max_tokens caps
 # thinking + response together, so give generous headroom.

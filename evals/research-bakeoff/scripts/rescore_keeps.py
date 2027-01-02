@@ -22,7 +22,7 @@ from autonomy import kept_chain_scores  # noqa: E402
 
 def main() -> None:
     results, work = Path(sys.argv[1]), Path(sys.argv[2])
-    from hiveloom.research.program import Program
+    from hiveloom.evolve.research.program import Program
 
     rows = [json.loads(line) for line in results.read_text().splitlines()]
     for row in rows:

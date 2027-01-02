@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CANONICAL=../../harnesses/article-extractor
+CANONICAL=../../tests/fixtures/harnesses/article-extractor
 HIVELOOM="${HIVELOOM_BIN:-../../.venv/bin/hiveloom}"
 # Shared with run_all_arms.sh (which exports both): the eval measures the
 # scaffolding delta, so the token budget must stay matched across arms —

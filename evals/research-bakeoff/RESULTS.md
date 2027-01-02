@@ -1,6 +1,6 @@
 # research-bakeoff — results
 
-Pre-registered go rule (from [the design](../../docs/design/autoresearch.md)): the research
+Pre-registered go rule (from [the design](https://github.com/FrancescoMrn/hiveloom/blob/v1.4.0/docs/design/autoresearch.md)): the research
 arm fixes **≥ 1.5×** the planted defects of `evolve --experiment`, at a false-promotion
 rate **no higher**.
 

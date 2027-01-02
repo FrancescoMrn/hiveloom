@@ -64,8 +64,8 @@ def main() -> None:
     home = Path(tempfile.mkdtemp(prefix="concepts-live-"))
     os.environ["HIVELOOM_HOME"] = str(home)
     os.environ["HIVELOOM_TRUST"] = "always"
-    from hiveloom.research.engine import Engine
-    from hiveloom.research.program import Program, init_program
+    from hiveloom.evolve.research.engine import Engine
+    from hiveloom.evolve.research.program import Program, init_program
 
     lab = home / "research-lab"
     shutil.copytree(LAB, lab, ignore=shutil.ignore_patterns(".hiveloom"))

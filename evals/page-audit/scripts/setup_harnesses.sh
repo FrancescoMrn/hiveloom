@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CANONICAL=../../harnesses/article-extractor
+CANONICAL=../../tests/fixtures/harnesses/article-extractor
 HIVELOOM="${HIVELOOM_BIN:-../../.venv/bin/hiveloom}"
 MAX_TOKENS="${MAX_TOKENS:-16000}"
 

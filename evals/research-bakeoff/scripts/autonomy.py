@@ -84,8 +84,8 @@ def main() -> None:
 
 
 def one(harness: Path, env: dict, source: Path, repeat: int, args) -> dict:
-    from hiveloom.research import service
-    from hiveloom.research.program import Program
+    from hiveloom.evolve.research import service
+    from hiveloom.evolve.research.program import Program
 
     defects = json.loads((source / "planted.json").read_text())["defects"]
     before = _test(harness, env)

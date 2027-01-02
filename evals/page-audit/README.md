@@ -49,5 +49,5 @@ python3 scripts/score.py                  # writes RESULTS.md
   reconstruct the verbatim list — which the validator then re-verifies against
   the live page. On pages with no recoverable signal, retries exhaust and the
   run fails loudly instead.
-- Needs the same two `models/claude.py` fixes and `~/.hiveloom/models.yaml`
-  entries as `../article-digest` (see its README).
+- Needs the same two `models/claude.py` fixes as `../article-digest` (see its
+  README); both have shipped.
