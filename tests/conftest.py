@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
-from hiveloom import construct, ext
+from hiveloom import ext
+from hiveloom.harness import construct
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_HARNESS = REPO_ROOT / "tests" / "fixtures" / "harnesses" / "example-summarizer"
+
+
+@pytest.fixture(autouse=True)
+def _restored_environment():
+    """Undo what a test left in the environment: the code it runs adopts `.env` files."""
+    before = dict(os.environ)
+    yield
+    for name in os.environ.keys() - before.keys():
+        del os.environ[name]
+    os.environ.update(before)
 
 
 @pytest.fixture(autouse=True)
@@ -26,10 +38,6 @@ def _isolated_extensions(tmp_path_factory, monkeypatch) -> None:
     monkeypatch.setenv("HIVELOOM_HOME", str(home))
     # Bypass the harness trust prompt; dedicated trust tests override this.
     monkeypatch.setenv("HIVELOOM_TRUST", "always")
-    # A real $HIVELOOM_AUTHORIZED_KEYS in the developer/CI environment must
-    # never leak into the suite — auth tests would read or write it instead
-    # of a throwaway store.
-    monkeypatch.delenv("HIVELOOM_AUTHORIZED_KEYS", raising=False)
     monkeypatch.setattr(ext, "_iter_entry_points", lambda: [])
     ext.reset()
     yield

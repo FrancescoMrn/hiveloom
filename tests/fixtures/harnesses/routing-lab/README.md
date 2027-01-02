@@ -20,7 +20,7 @@ every command below produces the same journal every time.
   ([journal.md](../../../../docs/journal.md))
 - **Signal-driven evolution** — `signal` locates the failure, `evolve` proposes
   an aimed fix, `assess` checks it against its prediction.
-  ([signal-driven-evolution.md](../../../../docs/signal-driven-evolution.md))
+  ([improving.md](../../../../docs/improving.md))
 
 | playbook | model         | tools                          |
 |----------|---------------|--------------------------------|

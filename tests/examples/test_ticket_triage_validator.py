@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
 
-_HARNESS = Path(__file__).resolve().parents[1] / "harnesses" / "ticket-triage"
+from fixture_paths import REPO_ROOT
+
+_HARNESS = REPO_ROOT / "harnesses" / "ticket-triage"
 _spec = importlib.util.spec_from_file_location(
     "check_triage", _HARNESS / "validators" / "check_triage.py"
 )

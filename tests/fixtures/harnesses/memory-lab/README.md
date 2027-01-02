@@ -37,7 +37,7 @@ what it learns.
   code the answer reports.
 - **Durable memory (L3)** — `memory.entries`, grown only through reviewed
   proposals: `propose_memory` from the executor, `evolve --propose` from the
-  evolver. ([signal-driven-evolution.md](../../../../docs/signal-driven-evolution.md))
+  evolver. ([improving.md](../../../../docs/improving.md#lessons-in-memory))
 
 ## Run it
 

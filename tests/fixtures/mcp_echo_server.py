@@ -1,4 +1,4 @@
-"""A tiny stdio MCP server used by tests/test_mcp.py.
+"""A tiny stdio MCP server used by tests/tools/test_mcp.py.
 
 Spawned as a real subprocess by the tests (``command=sys.executable, args=[this
 file]``) so the MCP bridge/adapter can be exercised against a real, offline,

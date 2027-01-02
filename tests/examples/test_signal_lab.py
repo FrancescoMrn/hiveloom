@@ -14,13 +14,13 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from typer.testing import CliRunner
 
 from hiveloom.cli import app
 from hiveloom.logging.journal import read_events
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SIGNAL_LAB = REPO_ROOT / "tests" / "fixtures" / "harnesses" / "signal-lab"
+SIGNAL_LAB = HARNESSES / "signal-lab"
 UPPER = "Look up invoice INV-1003 and report its amount."
 LOWER = "Look up invoice inv-1004 and report its amount."
 

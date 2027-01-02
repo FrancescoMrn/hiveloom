@@ -61,11 +61,10 @@ hiveloom trace <run_id>       # the ordered journal for one run
 
 ```bash
 hiveloom package . --docker --serve -o dist/           # a portable zip + Dockerfile in dist/
-hiveloom serve . --port 8080                            # POST /runs, GET /healthz
-hiveloom mcp serve .                                    # a run_quickstart tool for any MCP client
+hiveloom serve . --port 8080                            # POST /v1/runs, GET /healthz
 ```
 
-See [deploying-and-evolving.md](../../../../docs/deploying-and-evolving.md).
+See [deploying.md](../../../../docs/deploying.md).
 
 ## Try this
 
@@ -75,4 +74,4 @@ See [deploying-and-evolving.md](../../../../docs/deploying-and-evolving.md).
   --pattern 'BEGIN PRIVATE KEY'`.
 - Where to go next: `../example-summarizer` (tools, skills, verification),
   `../routing-lab` (playbooks, forking, evolution), `../signal-lab` (measured
-  evolution), `../delegation-lab` (harness-to-harness hand-off).
+  evolution).

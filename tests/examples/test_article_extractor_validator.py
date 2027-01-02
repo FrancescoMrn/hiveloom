@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
 
 import jsonschema
 import pytest
+from fixture_paths import HARNESSES
 
-_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "article-extractor"
+_HARNESS = HARNESSES / "article-extractor"
 _VALIDATOR = _HARNESS / "validators" / "article_on_page.py"
 _SCHEMA = _HARNESS / "schemas" / "output.json"
 

@@ -7,12 +7,13 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from typer.testing import CliRunner
 
 from hiveloom.cli import app
 from hiveloom.logging.journal import read_events
 
-LAB = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "routing-lab"
+LAB = HARNESSES / "routing-lab"
 FORCED = "FORCE_FAIL: handle incident.txt"
 
 

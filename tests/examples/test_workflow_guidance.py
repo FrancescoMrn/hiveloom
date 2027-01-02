@@ -5,13 +5,17 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from hiveloom import catalog, guide, runner
+from fixture_paths import REPO_ROOT
+
+from hiveloom import guide
 from hiveloom.evals import resolve_eval_spec, run_scorers
+from hiveloom.harness import catalog
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 from hiveloom.spec import annotate
 from hiveloom.spec.loader import validate_harness
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "harnesses" / "ranked-retrieval"
+EXAMPLE = REPO_ROOT / "harnesses" / "ranked-retrieval"
 
 
 def _copy_example(tmp_path: Path) -> Path:
