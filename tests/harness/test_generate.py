@@ -8,13 +8,13 @@ from pathlib import Path
 import pytest
 
 from hiveloom.errors import HiveloomError
-from hiveloom.generate.generator import (
+from hiveloom.harness.generate.generator import (
     build_meta_prompt,
     generate,
     load_generated,
     parse_plan,
 )
-from hiveloom.generate.llm import FakeStrongModel, build_strong_model
+from hiveloom.harness.generate.llm import FakeStrongModel, build_strong_model
 from hiveloom.models.fake import FakeModelProvider, text_response
 from hiveloom.spec import annotate
 from hiveloom.spec.loader import validate_harness
@@ -74,7 +74,7 @@ def test_generate_resolves_default_model_for_sdk(tmp_path: Path, monkeypatch):
         seen.append((model_id, base))
         return model
 
-    monkeypatch.setattr("hiveloom.generate.llm.build_strong_model", build)
+    monkeypatch.setattr("hiveloom.harness.generate.llm.build_strong_model", build)
 
     spec = generate("Count lines.", tmp_path / "h")
 
@@ -119,7 +119,7 @@ def test_strong_model_resolves_registered_provider(monkeypatch, tmp_path: Path):
 
 
 def test_strong_model_loads_harness_env(monkeypatch, tmp_path: Path):
-    from hiveloom.generate import llm
+    from hiveloom.harness.generate import llm
 
     (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=test-only\n")
     sentinel = FakeStrongModel([])
@@ -273,7 +273,7 @@ def test_generate_scans_env_vars(tmp_path: Path):
     harness = tmp_path / "h"
     generate("x", harness, FakeStrongModel([json.dumps(plan)]))
     # Rewrite the scaffolded hook to reference an env var, then re-finalize.
-    from hiveloom.generate.generator import _finalize
+    from hiveloom.harness.generate.generator import _finalize
 
     (harness / "tools" / "fetch.py").write_text(
         "import os\n\ndef fetch(q: str) -> str:\n    return os.environ['ERP_API_KEY']\n"

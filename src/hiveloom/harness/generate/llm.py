@@ -59,11 +59,22 @@ class StrongModel(ABC):
 class ClaudeStrongModel(StrongModel):
     """A strong Claude model via the ``anthropic`` SDK (no sampling params)."""
 
-    def __init__(self, model_id: str = DEFAULT_STRONG_MODEL, api_key: str | None = None):
+    def __init__(
+        self,
+        model_id: str = DEFAULT_STRONG_MODEL,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+    ):
         import anthropic  # imported lazily so tests never need the SDK/key
 
         self._model_id = model_id
-        self._client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        kwargs: dict[str, object] = {}
+        if api_key:
+            kwargs["api_key"] = api_key
+        if base_url:
+            kwargs["base_url"] = base_url
+        self._client = anthropic.Anthropic(**kwargs)
 
     def generate(self, *, system: str, user: str, max_tokens: int | None = None) -> str:
         # Streamed: a proposal budget this size is past what the SDK will send
@@ -140,6 +151,15 @@ def build_strong_model(model_id: str | None, base: Path | None = None) -> Strong
         prefix, rest = model_id.split("/", 1)
         if prefix in ext.provider_names():
             return ProviderStrongModel(ext.build_provider(prefix, base), rest)
+
+    proxy = ext.resolve_llm_proxy(base)
+    if proxy is not None:
+        proxy_url, proxy_token = proxy
+        return ClaudeStrongModel(
+            model_id or DEFAULT_STRONG_MODEL,
+            api_key=proxy_token,
+            base_url=f"{proxy_url}/anthropic",
+        )
 
     if base is not None and (base / ".env").exists():
         try:

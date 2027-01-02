@@ -15,10 +15,10 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from hiveloom import construct
-from hiveloom.catalog import CATALOGS
 from hiveloom.errors import HiveloomError
-from hiveloom.generate.llm import StrongModel
+from hiveloom.harness import construct
+from hiveloom.harness.catalog import CATALOGS
+from hiveloom.harness.generate.llm import StrongModel
 from hiveloom.spec import annotate
 from hiveloom.spec.loader import load_spec, validate_harness
 from hiveloom.spec.schema import HarnessSpec
@@ -140,6 +140,7 @@ def _apply_step(directory: Path, step: dict[str, Any]) -> None:
             builtin=builtin,
             code=step.get("code"),
             description=step.get("description"),
+            confined=bool(step.get("confined", False)),
             **params,
         )
     elif op == "add_validator":
@@ -238,7 +239,7 @@ def generate(
     if model is not None and model_id is not None:
         raise PlanError("pass either model or model_id, not both")
     if model is None:
-        from hiveloom.generate.llm import build_strong_model
+        from hiveloom.harness.generate.llm import build_strong_model
 
         model = build_strong_model(model_id, directory)
     blueprint_text = (
