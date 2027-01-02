@@ -33,10 +33,6 @@ dependencies = [
     "mcp>=2.0.0",
     "python-dotenv>=1.0",
     "jsonschema>=4.0",
-    "starlette>=1.0",
-    "uvicorn>=0.30",
-    "pyjwt[crypto]>=2.15.1",
-    "cryptography>=42.0",
 ]
 
 # Rendered as the sidebar links on the PyPI project page. Without these the
@@ -49,13 +45,30 @@ Changelog = "https://github.com/FrancescoMrn/hiveloom/blob/main/CHANGELOG.md"
 Issues = "https://github.com/FrancescoMrn/hiveloom/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
+# Read files from a bucket that project.yaml connects.
+s3 = ["botocore>=1.35"]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=7.0",
+    "ruff>=0.16.0",
+    "starlette>=1.0",
+    "uvicorn>=0.30",
+    "botocore>=1.35",
+]
 
 # PEP 735 dependency group so bare `uv sync`/`uv run` (no `--extra dev`) puts
 # the developer tooling on the PATH the quality-bar commands spawn from.
-# Additive to the `dev` extra.
+# Additive to the `dev` extra. starlette and uvicorn are here for the workbench
+# API (devtools/ui/server.py) and its tests; the library does not import them.
 [dependency-groups]
-dev = ["pytest>=8.0", "pytest-cov>=7.0", "ruff>=0.16.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=7.0",
+    "ruff>=0.16.0",
+    "starlette>=1.0",
+    "uvicorn>=0.30",
+    "botocore>=1.35",
+]
 
 [project.scripts]
 hiveloom = "hiveloom.cli:app"
@@ -78,18 +91,18 @@ packages = ["src/hiveloom"]
 "SKILL.md" = "hiveloom/agent_docs/SKILL.md"
 "skills" = "hiveloom/agent_docs/skills"
 "docs/task-confinement.md" = "hiveloom/agent_docs/docs/task-confinement.md"
+"docs/use-cases.md" = "hiveloom/agent_docs/docs/use-cases.md"
+"docs/http-api.md" = "hiveloom/agent_docs/docs/http-api.md"
 "docs/spec.md" = "hiveloom/agent_docs/docs/spec.md"
 "docs/architecture.md" = "hiveloom/agent_docs/docs/architecture.md"
 "docs/models.md" = "hiveloom/agent_docs/docs/models.md"
 "docs/extending.md" = "hiveloom/agent_docs/docs/extending.md"
 "docs/evaluating.md" = "hiveloom/agent_docs/docs/evaluating.md"
-"docs/delegation.md" = "hiveloom/agent_docs/docs/delegation.md"
-"docs/signal-driven-evolution.md" = "hiveloom/agent_docs/docs/signal-driven-evolution.md"
+"docs/improving.md" = "hiveloom/agent_docs/docs/improving.md"
 "docs/research.md" = "hiveloom/agent_docs/docs/research.md"
 "docs/journal.md" = "hiveloom/agent_docs/docs/journal.md"
 "docs/workbench.md" = "hiveloom/agent_docs/docs/workbench.md"
-"docs/deploying-and-evolving.md" = "hiveloom/agent_docs/docs/deploying-and-evolving.md"
-"docs/control-plane.md" = "hiveloom/agent_docs/docs/control-plane.md"
+"docs/deploying.md" = "hiveloom/agent_docs/docs/deploying.md"
 "docs/sync-protocol.md" = "hiveloom/agent_docs/docs/sync-protocol.md"
 
 # The sdist carries the library, the example harnesses, and the agent
@@ -105,18 +118,18 @@ only-include = [
     "AGENTS.md",
     "SKILL.md",
     "docs/task-confinement.md",
+    "docs/use-cases.md",
+    "docs/http-api.md",
     "docs/spec.md",
     "docs/architecture.md",
     "docs/models.md",
     "docs/extending.md",
     "docs/evaluating.md",
-    "docs/delegation.md",
-    "docs/signal-driven-evolution.md",
+    "docs/improving.md",
     "docs/research.md",
     "docs/journal.md",
     "docs/workbench.md",
-    "docs/deploying-and-evolving.md",
-    "docs/control-plane.md",
+    "docs/deploying.md",
     "docs/sync-protocol.md",
     "README.md",
     "LICENSE",
@@ -133,6 +146,7 @@ exclude = [
 ]
 
 [tool.ruff]
+cache-dir = ".cache/ruff"
 line-length = 100
 target-version = "py311"
 
@@ -140,11 +154,17 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B"]
 ignore = ["B008"]  # typer uses function calls in argument defaults
 
+[tool.ruff.lint.isort]
+known-first-party = ["hiveloom"]  # also for old module paths, which have no file
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+cache_dir = ".cache/pytest"
+pythonpath = ["tests/support"]  # helpers more than one test folder uses
 addopts = "-q"
 
 [tool.coverage.run]
+data_file = ".cache/coverage"
 branch = true
 source = ["hiveloom"]
 
