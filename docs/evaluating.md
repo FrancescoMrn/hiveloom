@@ -118,90 +118,63 @@ hiveloom eval status eval_0123456789abcdef --json
 hiveloom eval resume eval_0123456789abcdef --json
 ```
 
-`eval run` performs a live provider probe before scheduling cases. That probe
-can make up to two provider calls and may incur cost. Eval documents default
-to `model_identity: exact`; use `alias` only with an explicit `model_aliases`
-set. A rejected identity or missing required capability stops the batch before
-the first case runs.
+Before the first case, `eval run` probes the provider with up to two real calls, which
+may cost money. A wrong model or a missing capability stops the batch there.
 
-`exact` means the provider must serve the model id the harness requested, which
-providers that resolve an alias to a dated snapshot never do — asking Anthropic
-for `claude-haiku-4-5` gets `claude-haiku-4-5-20251001` back, and `exact`
-rejects that before the first case. Pin the served id instead:
+### Which model answered
+
+| `model_identity` | Accepts |
+|---|---|
+| `exact` (default) | only the model id the harness asked for |
+| `alias` | also the ids in `model_aliases` |
+| `warn` | anything, and records the difference |
+
+Some providers answer an alias with a dated id. Asking Anthropic for
+`claude-haiku-4-5` returns `claude-haiku-4-5-20251001`, which `exact` rejects. Name
+the id that is served, without the provider in front:
 
 ```yaml
 model_identity: alias
 model_aliases: [claude-haiku-4-5-20251001]
 ```
 
-Aliases are matched against the **bare model id the provider reports**, not
-`provider/model`. Use `model_identity: warn` to record a difference on the
-manifest without failing the batch.
+### Interrupt and resume
 
-The manifest records eval, dataset, scorer, and harness identities plus every
-cell's case digest, repetition, requested and effective model, per-call model
-identity (`call_models`), execution fingerprint, run ID, trace state, scorer
-state, and metric-ingestion state.
-Raw case IDs and expected values are not stored in the manifest. Resume refuses
-to mix work after the eval, dataset, scorer, harness behavior, provider adapter,
-or effective model changes. Completed cells are neither executed nor scored
-again.
+- **Ctrl-C** (or `SIGTERM`, `SIGHUP`) stops the batch with exit `130` and prints the
+  `eval resume` command. Cells in flight go back to `pending`, and the interruption
+  does not count as a retry. For a long batch, `nohup hiveloom eval run …` outlives
+  the terminal.
+- **Resume** never runs or scores a finished cell again. It refuses to continue if the
+  eval, dataset, scorer, harness, provider adapter or model changed.
+- An interrupt before the manifest exists, during the probe or the trust question,
+  leaves nothing to resume and says so.
 
-`--infrastructure-retries` applies only when the runner cannot obtain a
-completed model result. Each retry has a distinct run ID. Harness verification
-failures, guardrail halts, and provider responses recorded as run outcomes are
-completed cells and are not reclassified as infrastructure errors.
+### Retries
 
-Resume keeps that lifetime retry ceiling by default. After fixing an outage,
-explicitly raise it to permit further attempts, using the CLI or SDK:
+`--infrastructure-retries` covers only cells that got no result from the model, such as
+an outage. A failed check or a guardrail halt is a result, and is never retried. The
+number is a total per cell, from 0 to 20, on top of the first attempt. After fixing an
+outage you can raise it, never lower it:
 
 ```bash
 hiveloom eval resume eval_0123456789abcdef --infrastructure-retries 3 --json
 ```
 
-```python
-resume_eval(eval_run_id, execute_cell=callback, infrastructure_retries=3)
-```
+### Running cells yourself
 
-The value is an absolute ceiling of zero to twenty retries per cell, in addition
-to the original attempt. A ceiling of three permits four total attempts; it
-does not grant three new attempts on every resume. It cannot decrease the
-recorded ceiling. Attempt counts and run IDs are retained, completed cells are
-untouched, and result checkpoints still recover without another execution.
-The new ceiling is persisted only after all resume identity checks pass.
+`run_eval(..., execute_cell=callback)` takes a complete `RunResult` from your code, for
+example from a disposable container. `resume_eval` takes the same callback.
 
-The SDK's `run_eval(..., execute_cell=callback)` accepts a complete `RunResult`
-from each callback. Before scoring, the runner atomically checkpoints that
-result under `~/.hiveloom/evals/<eval_run_id>/results/` (or the configured
-`HIVELOOM_HOME`). This includes artifacts added after the run's trace was
-written, such as a workspace archive copied out of a disposable container.
-The files have owner-only permissions and use the harness's `logging.redact`
-patterns, keys, and paths, just like trace payloads. The manifest and Hive
-index continue to contain receipts rather than model or tool payloads.
+- Each result is saved before it is scored, under
+  `~/.hiveloom/evals/<eval_run_id>/results/`, readable only by you and redacted like a
+  journal. Resume scores a saved result without running the cell again, so scorers must
+  accept redacted values.
+- Your callback keeps the files that artifacts point to.
+- A saved result that cannot be read is reported as `InvalidCheckpoint`. Restore it
+  before resuming that cell.
+- Keep the eval folder together with its traces when you move or back up a run.
 
-`resume_eval(..., execute_cell=callback)` scores a checkpointed result without
-executing the cell again, including runs with tracing disabled. Scorers must
-therefore accept redacted values during recovery. Artifact references are
-preserved; the callback remains responsible for keeping their files available.
-A malformed or unreadable checkpoint records an `InvalidCheckpoint` recovery
-error and leaves the eval incomplete, without executing the cell again. Restore
-a valid checkpoint from backup before resuming that cell. Runs without a result checkpoint,
-including older evals and interruptions before a callback returns, retain
-trace-based recovery. Keep the eval directory with the traces when moving or
-backing up a run; older HiveLoom releases do not read result checkpoints.
-Ctrl-C, `SIGTERM` or `SIGHUP` during `eval run` or `eval resume` stops the
-batch: cells that had not started stay `pending`, the cells in flight return to
-`pending` with `error_phase: interrupted` and no attempt charged against the
-retry ceiling, the manifest is `incomplete`, and the command exits with status
-130 after printing the `eval resume` command. The interrupted attempt keeps its
-run ID, so a trace that finished anyway is recovered on resume instead of being
-run again; otherwise the cell runs under the next run ID. The process leaves
-without waiting for the provider calls in flight, which closes their sockets;
-whether the server stops generating is up to the server. The first signal wins:
-later ones are ignored while the manifest is written. A signal the caller
-ignored on purpose stays ignored, so `nohup hiveloom eval run ...` still
-outlives its terminal. An interrupt before the manifest exists (during the
-probe or the trust prompt) leaves nothing to resume and says so.
+The manifest holds digests, run ids and states, never case ids or expected values.
 
 ## Report and compare
 
@@ -218,22 +191,18 @@ aggregate includes its sample and missing-value counts. Costs are grouped by
 `billed`, `estimated`, or `mixed`; a comparison never treats billed and
 estimated values as a paired cost delta.
 
-A report names the model behind every cell. `effective_models` is the set of
-models any cell reported; `cell_identities` has one entry per cell with its
-`effective_model` (the last call that reported one), `call_effective_models`
-(every provider call in order, `null` for a call that reported no model), and
-`call_count`.
-Both of the last two are `null` when the executor did not report per-call
-identity (an older trace or a custom executor) and `[]`/`0` when the cell made
-no calls. A cell with a run outcome that cannot say which model served it is
-listed in `cell_identity_missing` with a `reason` of `no_model_calls`,
-`call_without_effective_model`, or `no_effective_model`, and counted in
-`cells.identity_missing_count`; `cells.identity_mixed_count` counts cells whose
-calls served more than one model. Pending and infrastructure-error cells are
-already in `cells.missing_count` and are not flagged. A collector should refuse
-an eval with `identity_missing_count > 0` or with a model it did not expect in
-`cell_identities`, rather than read a modelless cell as correct. A manifest
-that recorded `call_models` cannot be resumed by an older release.
+A report also says which model served every cell:
+
+| Field | Holds |
+|---|---|
+| `effective_models` | every model any cell reported |
+| `cell_identities` | per cell: `effective_model`, `call_effective_models` (one per call), `call_count` |
+| `cell_identity_missing` | cells that cannot say, with a `reason`: `no_model_calls`, `call_without_effective_model` or `no_effective_model` |
+| `cells.identity_missing_count`, `cells.identity_mixed_count` | how many cannot say, and how many used more than one model |
+
+`call_effective_models` and `call_count` are `null` when the executor did not report
+them. Do not accept an eval with `identity_missing_count > 0`, or with a model you did
+not expect.
 
 Comparisons pair the hashed case identity and repetition before calculating
 deltas. Baseline-only and candidate-only cells remain listed instead of being
@@ -255,8 +224,6 @@ Only digests and counts are returned by validation. The raw case set and
 expected values stay in the evaluator process. Scorers should put aggregates,
 bounded diagnostics, and non-sensitive identifiers in their outputs, never CV
 text, application rows, or full model/tool payloads.
-
-Normal `hiveloom run` behavior is unchanged.
 
 The checked-in [`ranked-retrieval`](../harnesses/ranked-retrieval/) example is
 an offline reference for the complete local contract: synthetic cases,

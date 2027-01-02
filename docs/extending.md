@@ -1,14 +1,12 @@
 # Extending hiveloom
 
-hiveloom's catalog is open: tools, guardrails, validators, loop policies,
-compaction methods, event hooks, eval datasets/scorers, and model providers are
-**catalog entries**,
-and extensions register new entries through one API. A registered entry shows
-up in `hiveloom catalog`, validates in specs like a builtin, and appears in the
-generator's meta-prompt — so `hiveloom generate` can weave harnesses with a
-capability the moment its pack is installed. MCP tools are the dynamic
-exception: they come from declared servers at run time and appear in
-`hiveloom mcp list-tools`, not `hiveloom catalog`.
+Tools, guardrails, validators, loop policies, compaction methods, hooks, eval
+datasets and scorers, and model providers are all **catalog entries**. An extension
+registers new ones. They then appear in `hiveloom catalog`, validate like a builtin,
+and are offered by `hiveloom generate`.
+
+For one harness you often need no extension: a `path.py:function`
+[code hook](spec.md#code-hooks) or an [MCP server](spec.md#mcp-servers) is enough.
 
 ## Writing an extension
 
@@ -58,9 +56,10 @@ def hiveloom_extension(hive: ExtensionAPI) -> None:
 ```
 
 Base classes to implement: `hiveloom.tools.registry.Tool`,
-`hiveloom.guardrails.base.Guardrail`, `hiveloom.verify.base.Verifier`,
-`hiveloom.loop.policies.LoopPolicy`,
-`hiveloom.context.manager.CompactionMethod`.
+`hiveloom.runtime.guardrails.base.Guardrail`, `hiveloom.verify.base.Verifier`,
+`hiveloom.runtime.loop.policies.LoopPolicy`,
+`hiveloom.runtime.context.manager.CompactionMethod`. A pack that also supports
+hiveloom 1.4 leaves `runtime.` out of these paths; both forms work here.
 Eval factories return a loader with `load()` or a scorer with
 `score(ScorerContext)`; see [evaluating.md](evaluating.md).
 
@@ -115,51 +114,27 @@ change the code a harness loads.
 
 ## Model providers
 
-`model.provider` is a registry name, not a hard-coded literal. Builtin
-providers already cover the major labs (`claude`, `openai`, `gemini`,
-`mistral`, `deepseek`, `xai`), the aggregators (`groq`, `openrouter`,
-`together`, `fireworks`), and local servers (`ollama`, `vllm`) — run
-`hiveloom models` to list them. **[models.md](models.md) is the full
-reference**: endpoints, key variables, pricing rules, open vs fixed catalogs,
-and `~/.hiveloom/models.yaml` customisation.
-
-What belongs here is the programmatic path, for anything that is not an
-OpenAI-compatible HTTP endpoint:
+Any OpenAI-compatible server needs only an entry in `models.yaml`, and the builtin
+providers need nothing: see [Models and providers](models.md). Write code only for an
+API that speaks something else:
 
 ```python
-def setup(hive):
+def hiveloom_extension(hive):
     hive.register_provider(
         "mylab",
-        lambda ctx: MyProvider(),        # must return a ModelProvider
+        lambda ctx: MyProvider(),        # returns a ModelProvider
         api_key_env="MYLAB_API_KEY",
-        base_url="https://api.mylab.example/v1",
         open_catalog=False,              # only the ids below validate
-        reasoning_style="openai",        # which field carries `model.reasoning`
+        reasoning_style="none",          # see models.md#reasoning-control
         models=[{"id": "mylab-small", "input_cost_per_mtok": 0.1,
-                 "output_cost_per_mtok": 0.4,
-                 "supports_tool_calling": True,
-                 "supports_structured_output": False,
-                 "supports_reasoning_replay": True}],
+                 "output_cost_per_mtok": 0.4, "supports_tool_calling": True}],
     )
 ```
 
-`reasoning_style` (`openai`, `openrouter`, `chat_template` or `none`; default
-`openai`) says which request field carries `model.reasoning` on that host, and
-`none` makes a non-default level a validation error; the same key works on a
-`models.yaml` provider entry, and a model entry may set `reasoning: true` so
-`hiveloom validate` can warn about a small `max_tokens`. The built-in
-OpenAI-compatible adapter honors the style; a custom `ModelProvider` receives
-`config.reasoning` and decides for itself, and should return the fields it sent
-in `ModelResponse.reasoning_sent`. See
-[models.md](models.md#reasoning-control).
+A name that already exists is refused. Only `models.yaml` may override a builtin.
 
-Registering a name that already exists raises, so two packs cannot silently
-fight over one provider name; only `models.yaml` may override a builtin.
-Pricing lives in the registry, and unknown models fall back to conservative
-Haiku-class pricing so cost guardrails never under-count.
-
-Provider adapters return the old `ModelResponse(text=..., usage=...)` minimum
-or add provenance that Hiveloom can carry without knowing the vendor:
+Your adapter returns a `ModelResponse`. `text` and `usage` are enough; the rest adds
+detail to the record:
 
 ```python
 from hiveloom.models import ModelResponse, Usage
@@ -167,83 +142,24 @@ from hiveloom.models import ModelResponse, Usage
 return ModelResponse(
     text=answer,
     usage=Usage(input_tokens=120, output_tokens=20),
-    model=raw["model"],                 # identity actually reported
+    model=raw["model"],                # the model that really answered
     provider_request_id=raw["id"],
-    billed_cost=raw["usage"]["cost"], # charge for this call
+    billed_cost=raw["usage"]["cost"],  # what this call was charged
     billed_currency="USD",
-    reasoning=replay_data,             # opaque JSON needed on the next turn
+    reasoning=replay_data,             # JSON the next turn must send back
     provider_metadata={"route": "fast"},
 )
 ```
 
-If a provider bills in another currency, retain the original amount and set
-`billed_cost_usd` only after the adapter performs a real conversion. Otherwise
-Hiveloom keeps the charge as provenance and uses its token-price estimate for
-the USD cost guardrail. Each provider call reports `cost_source` as `billed`
-or `estimated` in the journal and public run result.
-
-`reasoning` and `provider_metadata` must be JSON-safe and are size-bounded.
-Metadata reaches the trace through the normal `logging.redact` policy, but it
-is deliberately omitted from the run-result receipt. Do not put credentials in
-metadata; use the harness environment and provider constructor.
-
-OpenAI-compatible extensions can use supported codecs instead of copying
-private helpers:
-
-```python
-from hiveloom.models.openai_compat import (
-    normalize_openai_response,
-    to_openai_messages,
-    to_openai_tool,
-)
-```
-
-The pre-1.1 underscore names remain aliases for compatibility, not extension
-API. Reasoning fields normalized by this codec are replayed only to the same
-OpenAI-compatible provider and are dropped by Hiveloom at a model swap.
-
-Generate/evolve can use any provider too: `--model ollama/qwen3:32b`
-(`provider/model-id`). Note `model` stays in `ALWAYS_FROZEN` — the registry
-widens what a human or generator may choose, never what evolution can mutate.
-
-Adapters may override `ModelProvider.probe_capabilities(config)` for a
-provider-specific live check. Return only the generic
-`ProviderCapabilityObservation`; routing policy and vendor response bodies stay
-inside the extension. Core compares the reported effective model against the
-caller's exact or alias policy and never treats an alias as the requested ID.
-
-## MCP servers
-
-A harness can declare `mcp_servers`; their tools join the loop as ordinary
-tools (`mcp__<server-name>__<tool>`), discovered eagerly when the tool
-registry is built (including `run --dry-run`):
-
-```bash
-hiveloom add mcp-server --name search --stdio-command npx \
-  --stdio-arg -y --stdio-arg @foo/mcp-search \
-  --env-from-host API_KEY=FOO_SEARCH_API_KEY --dir ./h
-
-hiveloom add mcp-server --name jira --url https://mcp.acme.com/mcp \
-  --header-env 'Authorization=ACME_MCP_TOKEN' --tool search_issues --dir ./h
-
-hiveloom mcp list-tools --dir ./h   # see what a declared server actually exposes
-```
-
-A stdio server is spawned with a **minimal environment** (`HOME`, `PATH`,
-`SHELL`, `TERM`, `USER`, `LOGNAME`), plus `HIVELOOM_HOME`/`HIVELOOM_DB` when
-this process has them — locations, so a child `hiveloom mcp serve` shares this
-machine's Hive and trust store. Credentials are never forwarded implicitly:
-name each one in `--env-from-host` (`env_from_host_env`), or give the server's
-own folder a `.env`. The same applies to a `hiveloom mcp serve` launched by an
-agent host (Claude Code, Claude Desktop): configure the key in the host's
-server entry.
-
-A stdio server (`--stdio-command`) is **arbitrary local exec** — the same
-trust boundary as any other code hook. `mcp_servers` is **always frozen** from
-evolution, the same risk class as `extensions`. A remote tool's own
-`annotations` (e.g. `readOnlyHint`/`destructiveHint`) are **self-reported by
-an untrusted server and are never a security boundary** — the real boundaries
-are the always-frozen set plus harness trust gating.
+- For a charge in another currency, set `billed_cost_usd` only after a real
+  conversion. Otherwise the cost guardrail uses the token price.
+- `reasoning` and `provider_metadata` must be JSON and are limited in size. Never put
+  a credential in them.
+- Honor `config.reasoning`, and report what you sent in `reasoning_sent`.
+- Override `probe_capabilities(config)` if your API can say more than a live tool call
+  shows.
+- For an OpenAI-like API, reuse `to_openai_messages`, `to_openai_tool` and
+  `normalize_openai_response` from `hiveloom.models.openai_compat`.
 
 ## Lifecycle event hooks
 
@@ -276,7 +192,7 @@ hooks are the extensible middleware layer.
 **Skills** (progressive disclosure): `hiveloom add skill pdf-report
 --description "..."` scaffolds `skills/pdf-report/SKILL.md` and lists it in the
 spec. Only name + description enter the system prompt; the model reads the full
-file on demand with `file_read`.
+file on demand with `load_skill` or `file_read`.
 
 **Deferred tools**: mark a tool `deferred: true` and it stays out of the model's
 payload until the auto-added `search_tools` tool activates it — keeps context

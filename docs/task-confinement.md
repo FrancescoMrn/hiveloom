@@ -1,178 +1,180 @@
 # Task confinement
 
-**A hiveloom harness bounds how an agent explores a problem, executes a task,
-and improves from evidence.**
-
-General-purpose agents are designed to accept many kinds of work. A hiveloom
-harness takes the opposite approach: start with one repeatable task, give the
-model only the capabilities it needs, bound its autonomy, and define how the
-runtime will decide whether the result is acceptable.
-
-The harness is a folder because the boundary must survive beyond one
-conversation. It can be reviewed, committed, deployed, measured, and improved
-like code.
+What a harness limits, how each limit is enforced, and what it does not promise.
 
 ## Agent = model + harness
 
-The model supplies general reasoning. The harness supplies the task-specific
-system around it: instructions, tools, reference material, context policy,
-control loop, limits, and acceptance checks. Together they form the agent that
-actually performs the job.
+The model reasons. The harness is everything around it for one repeatable task:
+instructions, tools, limits and acceptance checks. Three roles share the work:
 
-Hiveloom is agent-native at both ends of that lifecycle:
-
-1. A capable **builder agent** can inspect the machine-readable schema and
-   catalog, then create the harness through the JSON-speaking construction CLI.
-   The same validation and rollback rules apply whether the author is a human,
-   a coding agent, or the built-in generator.
-2. A smaller **executor model** runs the resulting task many times inside the
-   declared boundary. It no longer has to rediscover the workflow, tools, output
-   contract, and recovery policy on every invocation.
-3. A calling **agent or application** can invoke the finished harness through
-   MCP, HTTP, the CLI, or the Python SDK and receive a validator-checked status.
-
-This separates expensive, broad reasoning at build and improvement time from
-cheap, bounded execution in the hot path.
-
-## The workflow can emerge from the problem
-
-Task confinement does not require knowing the solution before building the
-harness. Start with an initial task, permitted capabilities, and the properties
-a useful answer should satisfy. The workflow and instructions can change as
-you learn; the safety boundary remains enforced throughout.
-
-With an existing eval, a research director investigates runs and proposes
-candidate changes. With concepts and seed requests, it first drafts an
-acceptance contract and cases for human approval. A deterministic engine then
-runs experiments, compares candidates, reserves sealed confirmation, and
-stops on goals, budgets, futility, or a ceiling. It queues a proposal for
-review; `--yes` explicitly authorizes eligible application.
-
-Each cycle adds evidence for later decisions: tool results, verifier feedback,
-case metrics, costs, and outcome labels. Measured improvement may mean keeping
-a candidate, rejecting it, or learning that the allowed changes cannot solve
-the remaining problem. See [Research programs](research.md) and
-[Signal-driven evolution](signal-driven-evolution.md).
+- a **builder** (a person or a capable agent) declares the boundary once;
+- a small **executor** model works inside it, many times;
+- a **caller** (your application, or another agent) gets back a checked status.
 
 ## What the harness confines
 
-| Boundary | What declares or enforces it |
+| Boundary | Declared or enforced by |
 |---|---|
-| **Purpose** | The task input and `system_prompt` define the job. |
-| **Capabilities** | `tools`, `skills`, `playbooks`, hooks, and `mcp_servers` define what can enter the loop. |
-| **Autonomy** | Loop limits, context budgets, guardrails, tool policies, and cost ceilings bound execution. |
-| **Acceptance** | Validators check the final output; `require_verification` prevents an unchecked result from becoming success. |
-| **Change** | `mutable`, `frozen`, and always-frozen fields limit what evolution may propose or apply. |
-| **Evidence** | The harness version hash and run journal bind each result to the spec and code that produced it. |
+| **Purpose** | the task input and `system_prompt` |
+| **Capabilities** | `tools`, `skills`, `playbooks`, hooks, `mcp_servers` |
+| **Autonomy** | turn, time, cost and context limits; guardrails |
+| **Acceptance** | validators; `require_verification` stops an unchecked answer from counting |
+| **Change** | what evolution may touch, below |
+| **Evidence** | a version hash and a journal for every run |
 
-These controls live in the runtime, not only in instructions to the model. A
-model cannot declare its own answer valid, raise its cost ceiling, add a tool,
-or unfreeze an evolution field during a run.
+The runtime enforces these, not the prompt. A model cannot declare its own answer
+valid, raise its budget, or add a tool. If the checks still fail after the
+allowed retries, the run ends `verify_failed` rather than returning a wrong
+answer quietly.
+
+## What evolution can never change
+
+This is the one full list. `evolve`, research and autopilot are all held to it in
+code:
+
+- `id`, `guardrails`, `model`, `input_schema`, `confinement`, `egress`
+- `logging.redact`
+- `extensions`, `hooks`, `mcp_servers`
+- `memory.enabled`, `memory.max_entries`, `memory.max_entry_chars`,
+  `memory.prompt_budget_chars`, `memory.selection`, `memory.max_selected`
+- `evolution.auto_propose`, `evolution.reflect`, `evolution.trace_excerpts`,
+  `evolution.objectives`, `evolution.autopilot`
+- a playbook's `on_enter`, `on_exit`, `model` and `model_provider`, also when the
+  whole `playbooks` list is rewritten
+- anything the harness lists in `evolution.frozen`, and anything missing from
+  `evolution.mutable`
+
+`verify.validators` is not on the list, but it is left out of `evolution.mutable`
+by default, and autopilot never changes it. Unless you list it there, a playbook's own
+`validators` are protected too, even where `playbooks` is mutable: a proposal may add
+builtin checks, but it is rejected when it removes, loosens or renames away one a
+playbook already had, or makes runs start in a playbook without them.
+
+Code always needs a person's approval. The one exception is
+[confined Python helpers](improving.md#confined-python-helpers) under autopilot's
+`auto_confirmed` mode. You can change every one of these fields yourself with
+`hiveloom set`.
 
 ## Prompt injection: confine the consequences
 
-Hiveloom does not claim to reliably classify text as a prompt injection. That
-is an arms race, and a missed instruction is enough. It instead treats task
-input, retrieved documents, and tool results as untrusted and limits what an
-obedient model can do with them:
+hiveloom does not claim to recognize a malicious instruction. It treats task
+input, documents and tool results as untrusted, and limits what a model that obeys
+them can do:
 
-- injected text cannot add a tool, widen a tool's scope, authorize a spill
-  handle, change a frozen safety field, or declare its own output valid;
-- prefer narrow, typed tools whose authorization comes from run context rather
-  than model-supplied arguments;
-- the final provider request is screened for known credential shapes plus the
-  harness's full redaction policy (keys, paths, and patterns), including changes
-  made by request hooks; external tool arguments are screened too;
-- a shell rule with model-controlled arguments may read files only when an OS
-  sandbox is active. Without one, harmless `echo`/`printf` arguments remain
-  usable and every other command must be declared as exact argv; an exact
-  recursive walk that would cross runtime-private state is still refused;
-- `http_get` may contact a host listed in its `hosts` parameter. Any other host
-  asks the operator once during an interactive run and is denied by default in
-  non-interactive runs. Redirects cannot escape the approved set.
+- Injected text cannot add a tool, widen its scope, authorize a stored result,
+  change a frozen field, or pass its own check.
+- `http_get` reaches only hosts listed in its `hosts`. Any other host asks the
+  operator in an interactive run, and is refused in a non-interactive one.
+  Redirects are checked too.
+- A shell command that takes arguments from the model may read files only where
+  an OS sandbox is active. Without one, it must be declared as an exact command.
+- Outgoing requests and tool arguments are screened for credentials and for
+  whatever you redact.
 
-The useful guarantee is therefore not “the model ignored the injection.” It is
-“the injection could not grant itself undeclared authority, and the output was
-still checked before success.”
+Prefer narrow, typed tools that take their authority from the run, not from
+arguments the model writes.
 
-## Completion is a verdict
+## Process confinement
 
-Model completion and task success are different events. The model may produce a
-final answer, but hiveloom reports success only after the configured validators
-pass. A failed check can return precise feedback to the loop for a bounded retry;
-if the checks still fail, the run exits as `verify_failed` rather than quietly
-returning a wrong result.
+The `shell` tool and the `command_succeeds` validator start processes. `shell` is
+off until you give it an allowlist. What an allowed command may then do is set
+here:
 
-That distinction is what makes a harness useful to downstream automation. Its
-caller receives an explicit status with stable exit semantics instead of having
-to trust confident prose.
+```yaml
+confinement:
+  mode: auto                # auto | off | require
+  network: false
+  writable: true            # inside the harness folder
+  hide_home: true
+  env_passthrough: []       # extra environment variables to forward
+  timeout_seconds: 30       # for a `shell` call
+  max_output_bytes: 1048576 # kept per stream
+  max_memory_mb: 2048       # 0 = unlimited
+  max_processes: 0          # per user, so 0 unless hiveloom owns the uid
+```
 
-## More than a prompt, narrower than a general agent
+**Always, on every platform:** a scrubbed environment (no API keys), closed input,
+a private `HOME`, bounded output, resource limits, and a timeout that ends the
+whole process tree.
 
-A prompt describes desired behavior. A harness also supplies and enforces the
-surrounding system:
+**With a sandbox** (`bwrap` on Linux, `sandbox-exec` on macOS), also: writes only
+in the harness folder and a private scratch, no network, no home directory, and
+[runtime-private state](#runtime-private-state) hidden.
 
-- the exact tools and reference material available to the model;
-- the context assembly and compaction policy;
-- the maximum turns, wall-clock time, and spend;
-- deterministic output checks and retry behavior;
-- a journal of what actually happened;
-- a controlled path for changing the harness from measured failures.
+| `mode` | Without a sandbox on the machine |
+|---|---|
+| `auto` | runs with the always-on limits, which are **not** file-system isolation |
+| `require` | refuses to start any process |
+| `off` | never looks for a sandbox; same limits as `auto` |
 
-The goal is not maximum autonomy. It is the minimum autonomy that reliably
-completes one checkable job.
+```bash
+hiveloom confinement ./h --json   # what this machine will enforce for this harness
+hiveloom confinement              # what this machine can do at all
+```
+
+The journal's `run_started` records which sandbox was used.
+
+Details that matter when a command fails:
+
+- The allowlist is part of the tool's description, so the model reads it. Never
+  put a secret in a rule; use `env_passthrough`.
+- Pipes are never interpreted. Interpreters (`python3`, `sh`) and `find` with
+  `-exec` or `-delete` are refused by `hiveloom validate`.
+- A result is `exit=N`, then the output, with `[stderr]` before `[stdout]`.
+- `max_memory_mb` limits written memory, not reserved address space. A JVM's
+  initial heap counts, so set `-Xms` on a large host. macOS does not enforce it.
+
+### Runtime-private state
+
+Tools and spawned processes are kept away from hiveloom's own files, wherever an
+override puts them: `.hiveloom/` and the trace folder, stored tool results, the
+Hive database, the trust and key stores, `$HIVELOOM_HOME`, `.env` and other
+credential files. The `shell` tool refuses arguments that point there on every
+platform. Only a sandbox also stops a recursive walk that never names them.
+
+## What may leave the machine
+
+```yaml
+egress:
+  mode: redact              # redact | block | off
+  detect_credentials: true
+  patterns: []              # extra regexes, on top of logging.redact
+```
+
+- Every request to a model provider is screened after hooks run, using all of
+  `logging.redact` plus known credential shapes (private keys, AWS, Anthropic,
+  OpenAI, GitHub, Slack and Google tokens, JWTs, bearer headers).
+- `redact` replaces a match in the outgoing copy only. `block` halts the run.
+- Arguments to `http_get` and MCP tools are screened too, and a match blocks the
+  call.
+- The journal records which pattern matched and how often, never the text.
+
+Pattern matching cannot recognize arbitrary private data, such as a customer's
+name. Narrow tools and declared hosts are the main control.
 
 ## What task confinement does not mean
 
-Task confinement is not, by itself, a virtual-machine boundary. Builtin file
-tools are rooted to the harness directory, shell is disabled until an allowlist
-is configured, sensitive paths are blocked, and foreign harness folders are
-trust-gated before their Python hooks load. Those controls constrain the
-model-facing runtime surface.
+- **It is not a virtual machine.** Python hooks and extensions run inside the
+  hiveloom process, and MCP servers do their own input and output. Both are the
+  author's code, and a harness from elsewhere must be
+  [trusted](extending.md#trust) before any of it loads.
+- **Without a sandbox, a process is limited but not isolated.** Use `require` when
+  that matters.
+- **For harnesses you do not trust, use a container** or another OS boundary.
+  `hiveloom package --docker` builds the image; the deployment policy is yours.
 
-Processes the runtime *spawns* — the `shell` tool and the `command_succeeds`
-validator — always get a scrubbed environment, resource limits, bounded output,
-and a timeout that kills the whole process tree. OS isolation is optional:
-`auto` uses `bwrap` on Linux or `sandbox-exec` on macOS when available and
-otherwise continues with those portable controls; `require` is the explicit
-fail-closed choice; `off` skips discovery. `hiveloom confinement` reports what
-a given machine will actually enforce, and the run journal records which
-backend was used. The portable shell restriction above still applies in all
-three modes. See [the `confinement` section](spec.md#process-confinement).
+## Enforced in code
 
-That boundary stops at the process the runtime starts. Custom Python hooks and
-extensions execute inside the hiveloom process itself, and declared MCP servers
-perform their own local or network I/O — both by design, since both are the
-harness author's own code behind the trust gate. Run untrusted harnesses inside
-an appropriate container or operating-system sandbox; the packager can produce a
-container image, but deployment policy remains an operator responsibility.
+1. The cost guardrail is on by default (`max_cost_usd: 1.00`), even when the spec
+   leaves it out.
+2. Redaction runs before a journal is written.
+3. A stored tool result's handle grants nothing by itself. A fork inherits one only
+   from a verified journal.
+4. `recall_runs` sees only the running harness's own history.
+5. `propose_memory` queues a suggestion. It never writes the spec.
 
 ## When a task fits
 
-Hiveloom is a good fit when a task is:
-
-- repeated often enough to justify a durable artifact;
-- narrow enough to state as one job;
-- checkable with a schema, code validator, command, file assertion, or another
-  deterministic signal;
-- valuable enough that silent failure, runaway cost, or configuration drift
-  matters.
-
-One-off creative work and tasks with no meaningful acceptance signal are
-usually better handled directly by a general-purpose agent.
-
-## The lifecycle preserves the boundary
-
-1. **Construct:** a human, coding agent, or generator creates the harness
-   through the validated construction API.
-2. **Validate:** schema validation and a dry run catch invalid wiring before a
-   model call.
-3. **Run:** the executor works inside the declared tools, budgets, and loop
-   policy; validators decide the final status.
-4. **Inspect:** the journal records the exact version, context, calls, verdicts,
-   cost, and stopping reason.
-5. **Improve:** evolution reads measured failures but may change only approved
-   fields; applying a proposal remains a separate human action.
-
-The product is therefore not the conversation and not the model. It is the
-bounded, portable, verifiable task contract around the model.
+It is repeated, narrow enough to state as one job, checkable by code, and worth
+protecting from silent failure or runaway cost. One-off creative work with no way
+to check the result suits a general agent better.

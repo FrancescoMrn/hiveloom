@@ -158,29 +158,41 @@ The `claude` provider always requests prompt caching: the system prompt, the
 tool list, and the conversation tail are marked as cache breakpoints, so the
 stable prefix of an agent loop is written once and read cheaply on every later
 turn. Cache traffic is reported separately on usage (`cache_read_tokens`,
-`cache_write_tokens`) and priced at 0.1x / 1.25x the input price. OpenAI-style
+`cache_write_tokens`) and priced at 0.1x / 1.25x the input price. Reads cost
+less on newer models, and hiveloom prices them so: 0.05x on Opus and Sonnet 5.5
+and 5.6, 0.025x on Fable and Mythos 5.1 and 5.2. OpenAI-style
 servers cache implicitly; when they report `cached_tokens`, hiveloom splits
 them out of the input count and prices them the same way. Both feed the
 `max_cost_usd` guardrail and `hiveloom stats`, so cached runs show their real,
 lower cost.
 
+A harness sends the same prompt every time, which is what caching rewards. On a
+harness prompt of 7k tokens (Haiku 4.5, two model calls per run), the first run
+cost $0.0100 and each later run within the cache's lifetime $0.0019, 81% less.
+
+![Cost of the first run and of later runs, with prompt caching](assets/04-prompt-caching.png)
+
 ### Adaptive-thinking Claude models
 
-The newer Claude tiers (Opus 4.7 and later, Sonnet 5, Fable/Mythos) reject
-sampling parameters and reason with adaptive thinking. The provider adapts on
-its own — nothing to configure — but two consequences are worth knowing:
+The newer Claude tiers (Opus 4.7 and later, Sonnet 5 and later, Haiku 5.5,
+Fable/Mythos) reject sampling parameters and reason with adaptive thinking. The
+provider adapts on its own — nothing to configure — but three consequences are
+worth knowing:
 
-- `model.temperature` is **not sent** for those ids. The spec default of `0.0`
-  is a non-default value to that API and would fail the call, so it is dropped
-  rather than silently reinterpreted. Set it for other models as usual.
+- `model.temperature` is **not sent** for those ids: the API would fail the
+  call. For older models it is sent, together with the `anthropic-version` that
+  still accepts it.
+- A thinking block is valid only in the conversation that produced it. When
+  hiveloom has to change that conversation, for example by compacting it, it
+  asks the API to drop the older blocks instead of failing the run.
 - Thinking blocks are kept on the assistant turn and replayed verbatim, which
   those models require across a tool-use loop. They are billed as output
   tokens, so budget `model.max_tokens` for thinking *plus* the answer: a
   harness whose responses are large should raise it (the frontier evals use
   `16000`).
 
-Those ids are not all in the fixed `claude` catalog yet; register a missing one
-with its pricing in `models.yaml` as below.
+`hiveloom models claude` lists the ids in the builtin catalog; register a
+missing one with its pricing in `models.yaml` as below.
 
 ## Customising with `models.yaml`
 
@@ -357,7 +369,7 @@ Details worth knowing:
   format or an unrelated template flag never silently drops the mapped
   switch. Set the same nested key (say `enable_thinking`) to override it.
 - On Claude, `minimal` is sent as `low`; models whose thinking is always on
-  (Opus 5.5, Fable, Mythos) reject `none`; models without effort control
+  (Opus 5.5 and 5.6, Sonnet 5.6, Fable, Mythos) reject `none`; models without effort control
   (Haiku 4.5) accept only `none` and `default`. These are rejected when the
   spec is validated.
 - Every provider call records what was sent (`reasoning_sent` in `provider_calls`
@@ -385,18 +397,17 @@ providers:
 
 ## Generation and evolution models
 
-`hiveloom generate` and `hiveloom evolve` use a *strong* model, separate from
-the small executor inside the harness. Select it with `provider/model-id`:
+`generate`, `bootstrap` and `evolve` use a *strong* model, separate from the small
+executor inside the harness:
 
 ```console
 $ hiveloom generate "extract invoice totals" --model openai/gpt-4.1 -o ./invoices
 $ hiveloom evolve ./invoices --model ollama/qwen3:32b
 ```
 
-Without `--model` they default to a Claude strong model and need
-`ANTHROPIC_API_KEY`. Note that `model` is in `ALWAYS_FROZEN`: the registry
-widens what a human or a generator may *choose*, never what evolution may
-*mutate*.
+Without `--model` they use a Claude model and need `ANTHROPIC_API_KEY`. They write up
+to 32,768 output tokens when the model declares an output limit, and 4,096 when it
+does not. Evolution can never change a harness's own model.
 
 ## Compatibility notes
 
@@ -414,28 +425,5 @@ widens what a human or a generator may *choose*, never what evolution may
   namespace, e.g. `deepseek/deepseek-r1` — pass the id exactly as that service
   documents it.
 
-## Programmatic registration
-
-For anything that is not an OpenAI-compatible HTTP endpoint, register a
-provider from an extension:
-
-```python
-def setup(hive):
-    hive.register_provider(
-        "mylab",
-        lambda ctx: MyProvider(),
-        api_key_env="MYLAB_API_KEY",
-        open_catalog=False,
-        models=[{"id": "mylab-small", "input_cost_per_mtok": 0.1,
-                 "output_cost_per_mtok": 0.4}],
-    )
-```
-
-The factory must return a `ModelProvider` (see
-[`models/provider.py`](../src/hiveloom/models/provider.py)). Full extension
-mechanics live in [extending.md](extending.md).
-
-Strong-model generation and evolution use up to 32,768 output tokens when the
-model declares an output capability, capped by that capability. Models without
-a declared capability retain the 4,096-token default. SDK callers may request a
-positive budget explicitly, within any declared model limit.
+For an API that is not OpenAI-compatible, write a provider:
+[Extending hiveloom](extending.md#model-providers).
