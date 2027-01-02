@@ -7,15 +7,16 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from typer.testing import CliRunner
 
-from hiveloom import runner
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode
 from hiveloom.logging.hive import Hive
 from hiveloom.models.fake import FakeModelProvider, text_response, tool_response
+from hiveloom.runtime import runner
 
-EXAMPLE_HARNESS = Path(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE_HARNESS = HARNESSES / "example-summarizer"
 cli = CliRunner()
 
 _VALID = json.dumps({"title": "T", "summary": "short.", "key_points": ["a"]})

@@ -6,11 +6,12 @@ import json
 from pathlib import Path
 
 import pytest
+from fixture_paths import HARNESSES
 from typer.testing import CliRunner
 
-from hiveloom import construct
 from hiveloom.cli import app
 from hiveloom.errors import ExitCode, SpecError
+from hiveloom.harness import construct
 from hiveloom.spec.loader import load_spec
 
 runner = CliRunner()
@@ -40,12 +41,9 @@ def test_set_invalid_returns_spec_error_code(tmp_path: Path):
 
 
 def test_set_frozen_root_still_works_locally(tmp_path: Path):
-    """Fix-round-4: the HTTP control plane refuses ALWAYS_FROZEN roots
-    (guardrails/model/logging.redact/extensions/hooks/evolution.auto_propose)
-    for a remote `mutate`-scoped caller — that check lives entirely in
-    serve/app.py. The local CLI, backed directly by construct.set_value,
-    must keep working exactly as before for every field, frozen or not:
-    construct IS the sanctioned way to edit a spec locally.
+    """Frozen means frozen from evolution, not from the person at the keyboard:
+    construct IS the sanctioned way to edit a spec locally, so the CLI sets
+    every field, frozen or not.
     """
     directory = str(tmp_path / "h")
     runner.invoke(app, ["init", directory, "--name", "h", "--task", "T"])
@@ -256,10 +254,10 @@ def test_validate_missing_harness(tmp_path: Path):
 
 
 def test_unexpected_error_uses_runtime_exit_and_json(tmp_path: Path, monkeypatch):
-    from hiveloom import cli
+    from hiveloom.cli import build
 
     monkeypatch.setattr(
-        cli.construct,
+        build.construct,
         "init_harness",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
     )
@@ -314,7 +312,7 @@ def test_run_dry_run_needs_no_api_key():
     import shutil
     from pathlib import Path as _P
 
-    example = _P(__file__).resolve().parent / "fixtures" / "harnesses" / "example-summarizer"
+    example = HARNESSES / "example-summarizer"
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -386,8 +384,8 @@ def test_run_input_flags_are_mutually_exclusive(tmp_path: Path):
 
 
 def test_run_runtime_flags_reach_runner(tmp_path: Path, monkeypatch):
-    from hiveloom import runner as runner_mod
-    from hiveloom.loop.agent_loop import RunResult
+    from hiveloom.runtime import runner as runner_mod
+    from hiveloom.runtime.loop.agent_loop import RunResult
 
     directory = tmp_path / "h"
     construct.init_harness(directory, name="runtime-flags", task="Echo input.")
@@ -437,8 +435,8 @@ def test_run_runtime_flags_reach_runner(tmp_path: Path, monkeypatch):
 
 
 def test_run_prints_the_result_warnings(tmp_path: Path, monkeypatch):
-    from hiveloom import runner as runner_mod
-    from hiveloom.loop.agent_loop import RunResult
+    from hiveloom.runtime import runner as runner_mod
+    from hiveloom.runtime.loop.agent_loop import RunResult
 
     directory = tmp_path / "h"
     construct.init_harness(directory, name="warned", task="Echo input.")
@@ -455,38 +453,6 @@ def test_run_prints_the_result_warnings(tmp_path: Path, monkeypatch):
     r = runner.invoke(app, ["run", str(directory), "--input-text", "go", "--json"])
     assert r.exit_code == ExitCode.OK
     assert _json(r)["warnings"] == [warning]
-
-
-def test_control_plane_json_startup_contract(tmp_path: Path, monkeypatch):
-    from hiveloom import construct
-
-    directory = tmp_path / "h"
-    construct.init_harness(directory, name="served", task="Serve a thing.")
-    asgi_app = object()
-    calls: list[tuple[object, str, int]] = []
-    monkeypatch.setattr("hiveloom.serve.app.create_app", lambda *a, **k: asgi_app)
-    monkeypatch.setattr(
-        "uvicorn.run", lambda app, *, host, port: calls.append((app, host, port))
-    )
-
-    r = runner.invoke(
-        app,
-        [
-            "control-plane",
-            str(directory),
-            "--approve",
-            "--port",
-            "9001",
-            "--json",
-        ],
-    )
-
-    assert r.exit_code == ExitCode.OK
-    payload = _json(r)
-    assert payload["service"] == "control-plane"
-    assert payload["harness_dir"] == str(directory.resolve())
-    assert payload["port"] == 9001
-    assert calls == [(asgi_app, "127.0.0.1", 9001)]
 
 
 # --------------------------------------------------------------------------- #
@@ -506,7 +472,6 @@ def test_guide_lists_every_topic():
         "journal",
         "workbench",
         "deploying",
-        "control-plane",
         "sync-protocol",
     } <= set(names)
     # One topic per lifecycle skill, named without the hiveloom- prefix.
@@ -561,10 +526,12 @@ def test_guide_reads_the_packaged_copy_when_present(tmp_path: Path, monkeypatch)
     assert packaged.name == "agent_docs"  # the real constant is unchanged
 
 
-def test_mcp_serve_missing_harness_exits_spec_error(tmp_path: Path):
-    """`mcp serve` validates every directory at startup, before any protocol I/O."""
-    result = runner.invoke(app, ["mcp", "serve", str(tmp_path / "missing")])
-    assert result.exit_code == 3
+@pytest.mark.parametrize(
+    "command",
+    [["mcp", "serve", "."], ["registry", "list"], ["control-plane", "."], ["keys", "list"]],
+)
+def test_retired_commands_are_gone(command: list[str]):
+    assert runner.invoke(app, command).exit_code == 2  # typer: no such command
 
 
 # --------------------------------------------------------------------------- #
