@@ -11,10 +11,10 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from hiveloom import ext
-from hiveloom.confine import ConfinementUnavailable, run_confined, shell_argv
-from hiveloom.json_path import extract_json_path, parse_json_path
-from hiveloom.package import resolve_trace_dir
-from hiveloom.private import RunBoundary, runtime_private_paths
+from hiveloom.harness.package import resolve_trace_dir
+from hiveloom.runtime.safety.confine import ConfinementUnavailable, run_confined, shell_argv
+from hiveloom.runtime.safety.private import RunBoundary, runtime_private_paths
+from hiveloom.spec.json_path import extract_json_path, parse_json_path
 from hiveloom.spec.loader import import_hook
 from hiveloom.spec.schema import (
     BuiltinValidatorRef,
@@ -215,6 +215,15 @@ class CodeVerifier(Verifier):
                 feedback=str(result.get("feedback", "")),
                 verifier=self.name,
             )
+        if isinstance(result, tuple) and result:
+            # ``return False, "why"``: a non-empty tuple is always true, so the
+            # verdict is its first value, never the tuple itself.
+            feedback = result[1] if len(result) > 1 else None
+            return VerdictResult(
+                passed=bool(result[0]),
+                feedback="" if feedback is None else str(feedback),
+                verifier=self.name,
+            )
         return VerdictResult(passed=bool(result), verifier=self.name)
 
 
@@ -411,14 +420,19 @@ def _register_factories() -> None:
         "validators", "regex_match", lambda p, _c: RegexMatchVerifier(p["pattern"])
     )
     ext.register_builtin_factory(
-        "validators", "file_exists", lambda p, ctx: FileExistsVerifier(p["path"], ctx.base)
+        "validators",
+        "file_exists",
+        lambda p, ctx: FileExistsVerifier(
+            p["path"],
+            ctx.run_boundary.effective_workdir if ctx.run_boundary is not None else ctx.base,
+        ),
     )
     ext.register_builtin_factory(
         "validators",
         "command_succeeds",
         lambda p, ctx: CommandSucceedsVerifier(
             p["command"],
-            ctx.base,
+            ctx.run_boundary.effective_workdir if ctx.run_boundary is not None else ctx.base,
             timeout=p.get("timeout", 600),
             confinement=ctx.confinement,
             trace_root=ctx.trace_root,

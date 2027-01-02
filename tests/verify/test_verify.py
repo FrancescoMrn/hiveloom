@@ -68,6 +68,25 @@ def test_code_verifier_dict_and_verdict():
     assert v2.validate("x", {}).passed
 
 
+def test_code_verifier_reads_a_passed_and_feedback_pair():
+    def verdict(returned):
+        return CodeVerifier(lambda out, ctx: returned, name="c").validate("x", {})
+
+    failed = verdict((False, "the total is wrong"))
+    assert not failed.passed and failed.feedback == "the total is wrong"
+    assert failed.verifier == "c"
+    assert verdict((True, "")).passed
+    assert verdict((True, None)).passed and verdict((True, None)).feedback == ""
+    assert not verdict((False,)).passed
+    assert not verdict(()).passed
+
+
+def test_code_verifier_plain_values():
+    assert CodeVerifier(lambda out, ctx: True, name="c").validate("x", {}).passed
+    assert not CodeVerifier(lambda out, ctx: False, name="c").validate("x", {}).passed
+    assert not CodeVerifier(lambda out, ctx: None, name="c").validate("x", {}).passed
+
+
 def test_build_verifiers_from_spec(tmp_path: Path):
     _schema(tmp_path)
     spec = HarnessSpec.model_validate(

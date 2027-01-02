@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from hiveloom.execution import StepExecutionRecord
+from hiveloom.runtime.execution import StepExecutionRecord
 
 
 class VerdictResult(BaseModel):
