@@ -14,11 +14,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import yaml
+from fixture_paths import HARNESSES, REPO_ROOT
 from starlette.testclient import TestClient
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 SERVER = REPO_ROOT / "devtools" / "ui" / "server.py"
-EXAMPLE = REPO_ROOT / "tests" / "fixtures" / "harnesses" / "example-summarizer"
+EXAMPLE = HARNESSES / "example-summarizer"
 
 
 def _load():
@@ -45,7 +46,7 @@ def harness_copy(tmp_path: Path) -> Path:
 def client(harness_copy: Path, monkeypatch) -> TestClient:
     # An empty registry keeps the catalog to the one --dir harness, so tests do
     # not depend on what the developer running them happens to have registered.
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setenv("HIVELOOM_DB", str(harness_copy.parent / "ui-hive.db"))
     monkeypatch.setenv("HIVELOOM_UI_DB", str(harness_copy.parent / "workbench.db"))
     # The trust store is a real user-level file. Creating a harness records a
@@ -61,14 +62,14 @@ def test_slug_addresses_a_harness_by_name() -> None:
 
 
 def test_catalog_lists_explicit_dirs(harness_copy: Path, monkeypatch) -> None:
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     found = ui._catalog([str(harness_copy)])
     assert found["example-summarizer"]["ok"] is True
     assert found["example-summarizer"]["explicit"] is True
 
 
 def test_catalog_recursively_scans_a_harness_tree(tmp_path: Path, monkeypatch) -> None:
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     root = tmp_path / "harnesses"
     parent = root / "demo"
@@ -79,7 +80,7 @@ def test_catalog_recursively_scans_a_harness_tree(tmp_path: Path, monkeypatch) -
     # working state: a scan that listed them would flood the rail.
     candidate = parent / ".hiveloom" / "research" / "quotes" / "candidates" / "c0"
     construct.init_harness(candidate, name="demo", task="Candidate task.")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     found = ui._catalog([], [str(root)])
 
@@ -89,11 +90,11 @@ def test_catalog_recursively_scans_a_harness_tree(tmp_path: Path, monkeypatch) -
 
 
 def test_scan_is_refreshed_on_each_request(tmp_path: Path, monkeypatch) -> None:
-    from hiveloom import construct
+    from hiveloom.harness import construct
 
     root = tmp_path / "harnesses"
     construct.init_harness(root / "one", name="one", task="First.")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     scan_client = TestClient(ui.build_app([], [str(root)]))
     assert [row["id"] for row in scan_client.get("/api/harnesses").json()["harnesses"]] == [
         "one"
@@ -111,7 +112,7 @@ def test_broken_harness_is_a_row_not_a_crash(tmp_path: Path, monkeypatch) -> Non
     broken = tmp_path / "broken"
     broken.mkdir()
     (broken / "harness.yaml").write_text("name: [unclosed", encoding="utf-8")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     found = ui._catalog([str(broken)])
     assert found["broken"]["ok"] is False
@@ -342,131 +343,61 @@ def test_trajectory_detail_exposes_native_debugger_evidence(
     assert materialized["request"]["tools"][0]["name"] == "file_read"
 
 
-def test_run_detail_makes_a_delegated_run_legible(
+def test_a_journal_with_events_from_a_removed_feature_still_opens(
     client: TestClient, harness_copy: Path
 ) -> None:
-    """A hand-off is visible from both ends: receipts on the parent, kind on the child.
+    """hiveloom 1.2 to 1.4 could hand a task to another harness.
 
-    The workbench must not have to re-derive either. The parent's receipts come
-    off its recorded ``run_finished``; the child's lineage comes off the Hive
-    row the journal's ``run_started`` produced.
+    Their journals and Hive rows carry events, payload keys and a lineage kind
+    nothing writes any more. Opening one must still work, from both ends.
     """
     from hiveloom.logging.trace import TraceWriter
 
     traces = harness_copy / ".hiveloom" / "traces"
+    ending = {"status": "success", "reason": "", "turns": 1, "cost_usd": 0.03,
+              "duration_seconds": 2.5, "output": "ranked", "artifacts": []}
 
-    parent = TraceWriter(
-        traces,
-        run_id="run_ui_parent",
-        harness_name="example-summarizer",
-        version_hash="abc123def456",
-    )
+    parent = TraceWriter(traces, run_id="run_ui_parent", harness_name="example-summarizer",
+                         version_hash="abc123def456")
     parent.emit("run_started", input="rank these documents", policy="react", model="fake")
-    parent.emit(
-        "delegation_selected",
-        mode="on_start",
-        harness="ranked-retrieval",
-        success_rate=0.82,
-        total_runs=44,
-    )
-    parent.emit(
-        "delegation_started",
-        mode="on_start",
-        harness="ranked-retrieval",
-        depth=1,
-        chain=["hl-parent"],
-        cost_cap_usd=0.25,
-    )
-    parent.emit(
-        "delegation_finished",
-        mode="on_start",
-        harness="ranked-retrieval",
-        run_id="run_ui_child",
-        status="success",
-        cost_usd=0.031,
-        turns=3,
-    )
-    parent.emit(
-        "run_finished",
-        status="success",
-        reason="",
-        turns=1,
-        cost_usd=0.0321,
-        duration_seconds=2.5,
-        output="ranked",
-        delegated_cost_usd=0.031,
-        delegations=[
-            {
-                "harness": "ranked-retrieval",
-                "run_id": "run_ui_child",
-                "status": "success",
-                "cost_usd": 0.031,
-                "turns": 3,
-                "output": "ranked",
-                "reason": "",
-            }
-        ],
-        referrals=[
-            {
-                "harness": "scratch-harness",
-                "description": "a sketchpad",
-                "success_rate": 0.4,
-                "total_runs": 12,
-                "reason": "below_fitness",
-            }
-        ],
-        artifacts=[],
-        model_path="fake:parent",
-    )
+    parent.emit("delegation_started", mode="on_start", harness="ranked-retrieval", depth=1)
+    parent.emit("delegation_finished", mode="on_start", harness="ranked-retrieval",
+                run_id="run_ui_child", status="success")
+    parent.emit("run_finished", **ending, delegated_cost_usd=0.03, referrals=[],
+                delegations=[{"harness": "ranked-retrieval", "run_id": "run_ui_child"}])
 
-    child = TraceWriter(
-        traces,
-        run_id="run_ui_child",
-        harness_name="example-summarizer",
-        version_hash="abc123def456",
-    )
-    child.emit(
-        "run_started",
-        input="rank these documents",
-        policy="react",
-        model="fake",
-        lineage={
-            "kind": "delegation",
-            "parent_run_id": "run_ui_parent",
-            "parent_harness_id": "hl-parent",
-            "depth": 1,
-            "chain": ["hl-parent"],
-        },
-    )
-    child.emit(
-        "run_finished",
-        status="success",
-        reason="",
-        turns=3,
-        cost_usd=0.031,
-        duration_seconds=1.5,
-        output="ranked",
-        artifacts=[],
-        model_path="fake:child",
-    )
+    child = TraceWriter(traces, run_id="run_ui_child", harness_name="example-summarizer",
+                        version_hash="abc123def456")
+    child.emit("run_started", input="rank these documents", policy="react", model="fake",
+               lineage={"kind": "delegation", "parent_run_id": "run_ui_parent", "depth": 1})
+    child.emit("run_finished", **ending)
 
     detail = client.get("/api/runs/run_ui_parent").json()
-    assert detail["delegated_cost_usd"] == 0.031
-    assert [record["harness"] for record in detail["delegations"]] == ["ranked-retrieval"]
-    assert detail["delegations"][0]["run_id"] == "run_ui_child"
-    assert [referral["reason"] for referral in detail["referrals"]] == ["below_fitness"]
-    # The child hangs off the same parent link a fork does; `lineage_kind` is
-    # what tells the two apart, and the UI needs it to label the row.
-    children = detail["lineage"]["children"]
-    assert [row["run_id"] for row in children] == ["run_ui_child"]
-    assert children[0]["lineage_kind"] == "delegation"
+    assert detail["integrity"]["ok"] is True
+    assert [event["type"] for event in detail["events"]][1:3] == [
+        "delegation_started", "delegation_finished"]
+    assert "delegations" not in detail
+    [row] = detail["lineage"]["children"]
+    assert (row["run_id"], row["lineage_kind"]) == ("run_ui_child", "delegation")
+    assert client.get("/api/runs/run_ui_child").json()["run"]["parent_run_id"] == "run_ui_parent"
 
-    child_detail = client.get("/api/runs/run_ui_child").json()
-    assert child_detail["run"]["lineage_kind"] == "delegation"
-    assert child_detail["run"]["parent_run_id"] == "run_ui_parent"
-    # A run that delegated nothing still answers the same questions, emptily.
-    assert child_detail["delegations"] == []
-    assert child_detail["delegated_cost_usd"] == 0.0
+
+def test_created_harnesses_are_remembered_across_a_restart(
+    harness_copy: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HIVELOOM_HOME", str(tmp_path / "home"))
+    assert ui._catalog([]) == {}
+
+    ui._remember_harness(harness_copy)
+    ui._remember_harness(harness_copy)
+
+    # The file and its shape predate the workbench owning it, so a list written
+    # by an older hiveloom keeps filling the rail.
+    remembered = yaml.safe_load((tmp_path / "home" / "registry.yaml").read_text())
+    assert remembered == {"harnesses": [str(harness_copy.resolve())]}
+    assert list(ui._catalog([])) == ["example-summarizer"]
+    ui._forget_harness(harness_copy)
+    assert ui._catalog([]) == {}
 
 
 def test_context_endpoint_has_typed_missing_event(client: TestClient) -> None:
@@ -657,8 +588,8 @@ def test_an_empty_steering_message_is_rejected(client, live_run) -> None:
 # --------------------------------------------------------------------------- #
 def _real_run(harness_copy: Path) -> str:
     """A genuine finished run, so the journal is real and forkable."""
-    from hiveloom import runner
     from hiveloom.models.fake import FakeModelProvider, text_response
+    from hiveloom.runtime import runner
 
     (harness_copy / "notes.txt").write_text("The quick brown fox. " * 40)
     result = runner.run_harness(
@@ -779,7 +710,7 @@ def test_the_workbench_env_supplies_keys_to_every_harness(
     home = tmp_path / "hiveloom-home"
     home.mkdir()
     (home / ".env").write_text("ANTHROPIC_API_KEY=sk-workbench\n")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setenv("HIVELOOM_DB", str(tmp_path / "ui-hive.db"))
     monkeypatch.setenv("HIVELOOM_HOME", str(home))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -803,10 +734,10 @@ def test_a_harness_extension_provider_is_scoped_to_its_own_harness(
     registers that id when another harness's spec is built — so the directory
     has to say which harness it belongs to rather than offering it to all.
     """
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setenv("HIVELOOM_DB", str(harness_copy.parent / "ui-hive.db"))
     monkeypatch.setenv("HIVELOOM_HOME", str(harness_copy.parent / "hiveloom-home"))
-    routing_lab = REPO_ROOT / "tests" / "fixtures" / "harnesses" / "routing-lab"
+    routing_lab = HARNESSES / "routing-lab"
     client = TestClient(ui.build_app([str(harness_copy), str(routing_lab)]))
 
     def demo(harness_id: str) -> dict:
@@ -869,7 +800,7 @@ def test_a_forks_name_does_not_replace_its_parent(tmp_path: Path, monkeypatch) -
     fork = tmp_path / "summarizer-turn2"
     shutil.copytree(parent, fork)
 
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     found = ui._catalog([str(parent), str(fork)])
 
     assert len(found) == 2, "the fork replaced its parent instead of joining it"
@@ -888,7 +819,7 @@ def test_fork_ids_do_not_depend_on_registry_order(tmp_path: Path, monkeypatch) -
     shutil.copytree(EXAMPLE, parent, ignore=shutil.ignore_patterns(".hiveloom"))
     fork = tmp_path / "run-abc-turn2"
     shutil.copytree(parent, fork)
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     for order in ([str(parent), str(fork)], [str(fork), str(parent)]):
         found = ui._catalog(order)
@@ -912,7 +843,7 @@ def test_a_catalog_row_says_which_harness_contains_it(tmp_path: Path, monkeypatc
     fork = parent / ".hiveloom" / "forks" / "probe"
     fork.parent.mkdir(parents=True)
     shutil.copytree(parent, fork, ignore=shutil.ignore_patterns(".hiveloom"))
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     found = ui._catalog([str(parent), str(fork)])
     rows = {entry["folder"]: entry for entry in found.values()}
@@ -940,7 +871,7 @@ def test_a_scan_finds_forks_and_relates_them_to_their_harness(
     fork = parent / ".hiveloom" / "forks" / "probe"
     fork.parent.mkdir(parents=True)
     shutil.copytree(parent, fork, ignore=shutil.ignore_patterns(".hiveloom"))
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     found = ui._catalog([], [str(root)])
 
@@ -960,7 +891,7 @@ def test_a_fork_of_an_unregistered_harness_claims_no_parent(
     fork = parent / ".hiveloom" / "forks" / "probe"
     fork.parent.mkdir(parents=True)
     shutil.copytree(parent, fork, ignore=shutil.ignore_patterns(".hiveloom"))
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     found = ui._catalog([str(fork)])
 
@@ -979,7 +910,7 @@ def test_a_fork_that_no_longer_loads_is_still_that_harnesss_fork(
     fork = parent / ".hiveloom" / "forks" / "probe"
     fork.mkdir(parents=True)
     (fork / "harness.yaml").write_text("name: [unclosed", encoding="utf-8")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     found = ui._catalog([str(parent), str(fork)])
     broken = next(e for e in found.values() if not e["ok"])
@@ -1005,8 +936,8 @@ def test_run_rejects_removed_grouping_field(client: TestClient) -> None:
 
 
 def _recorded_run(harness_copy: Path, task: str) -> str:
-    from hiveloom import runner
     from hiveloom.models.fake import FakeModelProvider, text_response
+    from hiveloom.runtime import runner
 
     (harness_copy / "notes.txt").write_text("The quick brown fox. " * 40)
     return runner.run_harness(
@@ -1097,7 +1028,7 @@ def test_propose_from_parent_analyses_the_parent_version(client, harness_copy) -
     scoping bites: a fresh fork has no runs of its own, and its evidence is the
     parent's. Asserted through the analysis call, so this fails if the endpoint
     ever goes back to scoping a fork to its own hash."""
-    from hiveloom import fork as fork_mod
+    from hiveloom.runtime import fork as fork_mod
 
     fork_dir = harness_copy.parent / "probe"
     fork_dir.mkdir()
@@ -1141,8 +1072,8 @@ def test_resume_refuses_a_directory_that_is_not_a_fork(client) -> None:
 def test_resume_streams_the_fork_context(
     harness_copy: Path, monkeypatch
 ) -> None:
-    from hiveloom import fork as fork_mod
     from hiveloom.logging.hive import Hive
+    from hiveloom.runtime import fork as fork_mod
 
     parent_run_id = _real_run(harness_copy)
     with Hive() as hive:
@@ -1161,7 +1092,7 @@ def test_resume_streams_the_fork_context(
         seen.update(kwargs)
         return _Result()
 
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setattr(ui.trust_mod, "is_trusted", lambda _path: True)
     monkeypatch.setattr(ui.runner_mod, "run_harness", fake_run)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-placeholder")  # the run is faked
@@ -1211,7 +1142,7 @@ def test_a_fork_carries_its_lineage_so_the_ui_need_not_read_the_folder_name(
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     found = ui._catalog([str(parent), str(fork)])
 
     assert found["example-summarizer"]["fork"] is None
@@ -1498,7 +1429,20 @@ def test_copilot_info_names_the_bundled_expert(client: TestClient) -> None:
     payload = response.json()
     assert payload["name"] == "hiveloom-copilot"
     assert payload["version_hash"]
-    assert any("Create a harness" in suggestion for suggestion in payload["suggestions"])
+    assert all("Create a harness" in starter["prompt"] for starter in payload["starters"])
+    assert {suggestion["needs"] for suggestion in payload["suggestions"]} == {"harness", "run"}
+    assert "git_branch" in payload
+
+
+def test_git_branch_is_read_from_the_folder_harnesses_are_saved_in(tmp_path: Path) -> None:
+    assert ui._git_branch(tmp_path) is None
+    git = tmp_path / ".git"
+    for name in ("objects", "refs"):
+        (git / name).mkdir(parents=True)
+    (git / "HEAD").write_text("ref: refs/heads/feature/invoices\n", encoding="utf-8")
+    folder = tmp_path / "harnesses"
+    folder.mkdir()
+    assert ui._git_branch(folder) == "feature/invoices"
 
 
 def test_conversations_persist_thread_selection_and_artifacts(
@@ -1592,7 +1536,7 @@ def test_memories_persist_with_global_and_harness_scope(
 def test_copilot_memory_tools_use_the_selected_harness_scope(
     harness_copy: Path, monkeypatch
 ) -> None:
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     store = ui._MemoryStore(harness_copy.parent / "memory.db")
 
     def catalog():
@@ -1641,6 +1585,7 @@ def test_copilot_chat_runs_the_expert_with_caller_owned_selection(
         seen.update(kwargs)
         return _Result()
 
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-only")
     monkeypatch.setattr(ui.runner_mod, "run_harness", fake_run)
     with client.stream(
         "POST",
@@ -1717,7 +1662,7 @@ def test_copilot_reads_an_attached_file_through_safe_path(
     attachment = harness_copy / "uploads" / "failure-case.md"
     attachment.parent.mkdir(exist_ok=True)
     attachment.write_text("# Failure case\nThe title was invented.\n", encoding="utf-8")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
 
     def catalog():
         return ui._catalog([str(harness_copy)])
@@ -1744,9 +1689,9 @@ def test_copilot_creation_rolls_back_if_registration_cannot_commit(
     root.mkdir()
     monkeypatch.setenv("HIVELOOM_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(
-        ui.registry_mod,
-        "register",
-        lambda _directory: (_ for _ in ()).throw(OSError("registry unavailable")),
+        ui,
+        "_remember_harness",
+        lambda _directory: (_ for _ in ()).throw(OSError("home is read-only")),
     )
     service = ui._CopilotWorkbench(
         catalog=lambda: ui._catalog([], [str(root)]),
@@ -1754,7 +1699,7 @@ def test_copilot_creation_rolls_back_if_registration_cannot_commit(
         creation_root=root,
     )
 
-    with pytest.raises(OSError, match="registry unavailable"):
+    with pytest.raises(OSError, match="home is read-only"):
         service.create_harness(
             name="Incomplete",
             task="This must not survive a partial commit.",
@@ -1765,40 +1710,6 @@ def test_copilot_creation_rolls_back_if_registration_cannot_commit(
         )
 
     assert not (root / "incomplete").exists()
-
-
-def test_generated_interface_is_persisted_and_preserves_template_like_text(
-    client: TestClient, harness_copy: Path
-) -> None:
-    service = ui._CopilotWorkbench(
-        catalog=lambda: ui._catalog([str(harness_copy)]),
-        resolve=lambda harness_id: ui._resolve([str(harness_copy)], harness_id),
-        creation_root=harness_copy.parent,
-        selected_harness="example-summarizer",
-    )
-    artifact = service.create_interface(
-        "",
-        title="A __FIELD__ interface",
-        input_label="Source document",
-        submit_label="Summarize",
-        input_kind="file",
-    )
-
-    assert artifact["contract"]["kind"] == "file"
-    assert "<title>A __FIELD__ interface</title>" in artifact["html"]
-    assert "contentBase64" in artifact["html"]
-    assert "hiveloom:progress" in artifact["html"]
-    assert "function requestId()" in artifact["html"]
-    assert "async function execute()" in artifact["html"]
-    assert "submit.addEventListener('click', requestRun)" in artifact["html"]
-    assert "Enter a complete URL beginning with" in artifact["html"]
-    assert "Powered by" not in artifact["html"]
-    assert "pending = crypto.randomUUID()" not in artifact["html"]
-    assert Path(artifact["path"]).is_file()
-    response = client.get("/api/harnesses/example-summarizer/interface")
-    assert response.status_code == 200
-    assert response.json()["exists"] is True
-    assert response.json()["sha256"] == artifact["sha256"]
 
 
 # --------------------------------------------------------------------- #
@@ -1896,7 +1807,7 @@ def bundled_client(harness_copy: Path, installed: Path, monkeypatch) -> TestClie
     import shutil
 
     shutil.copytree(REPO_ROOT / "devtools" / "ui" / "copilot", installed / "copilot")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setenv("HIVELOOM_DB", str(harness_copy.parent / "ui-hive.db"))
     monkeypatch.setenv("HIVELOOM_UI_DB", str(harness_copy.parent / "workbench.db"))
     return TestClient(ui.build_app([str(harness_copy)]))
@@ -1956,7 +1867,7 @@ def test_a_workbench_without_a_bundle_says_so_instead_of_failing(
     import shutil
 
     shutil.copytree(REPO_ROOT / "devtools" / "ui" / "copilot", installed / "copilot")
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setenv("HIVELOOM_DB", str(harness_copy.parent / "ui-hive.db"))
     monkeypatch.setenv("HIVELOOM_UI_DB", str(harness_copy.parent / "workbench.db"))
     client = TestClient(ui.build_app([str(harness_copy)]))
@@ -2024,18 +1935,18 @@ def test_the_npm_package_manifest_ships_the_api_and_not_the_source() -> None:
 # --------------------------------------------------------------------------- #
 # Research programs
 # --------------------------------------------------------------------------- #
-RESEARCH_LAB = REPO_ROOT / "tests" / "fixtures" / "harnesses" / "research-lab"
+RESEARCH_LAB = HARNESSES / "research-lab"
 
 
 @pytest.fixture
 def research_client(tmp_path: Path, monkeypatch) -> Iterator[tuple[TestClient, Path]]:
     import shutil
 
-    from hiveloom import trust
+    from hiveloom.runtime.safety import trust
 
     lab = tmp_path / "research-lab"
     shutil.copytree(RESEARCH_LAB, lab, ignore=shutil.ignore_patterns(".hiveloom"))
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setenv("HIVELOOM_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("HIVELOOM_DB", str(tmp_path / "home" / "hive.db"))
     monkeypatch.setenv("HIVELOOM_UI_DB", str(tmp_path / "workbench.db"))
@@ -2045,7 +1956,7 @@ def research_client(tmp_path: Path, monkeypatch) -> Iterator[tuple[TestClient, P
     try:
         yield client, lab
     finally:
-        from hiveloom.research import service as research
+        from hiveloom.evolve.research import service as research
 
         try:
             # Stop requests are asynchronous. Finish workers while this test's
@@ -2110,7 +2021,7 @@ def test_a_research_program_runs_from_the_workbench(research_client) -> None:
 
 
 def test_research_refuses_a_bad_charter_and_an_untrusted_harness(research_client) -> None:
-    from hiveloom import trust
+    from hiveloom.runtime.safety import trust
 
     client, lab = research_client
     bad = client.post("/api/harnesses/research-lab/research",
@@ -2165,7 +2076,7 @@ def test_a_concepts_program_is_approved_and_answered_from_the_workbench(research
 
 
 def test_a_research_program_busy_elsewhere_is_a_409_not_a_silent_failure(research_client):
-    from hiveloom.research.program import Program
+    from hiveloom.evolve.research.program import Program
 
     client, lab = research_client
     client.post("/api/harnesses/research-lab/research",
@@ -2193,7 +2104,7 @@ def _copilot_tools():
 def test_the_copilot_starts_follows_and_relays_research(research_client) -> None:
     import time
 
-    from hiveloom.research import service as research
+    from hiveloom.evolve.research import service as research
 
     _client, lab = research_client
     tools = _copilot_tools()
@@ -2271,14 +2182,14 @@ def test_the_copilot_starts_on_the_model_the_person_picked(client: TestClient, m
 def test_a_program_the_workbench_was_running_resumes_when_it_starts_again(tmp_path, monkeypatch):
     import shutil
 
-    from hiveloom import trust
-    from hiveloom.research import service as research
-    from hiveloom.research.engine import Engine
-    from hiveloom.research.program import Program, init_program
+    from hiveloom.evolve.research import service as research
+    from hiveloom.evolve.research.engine import Engine
+    from hiveloom.evolve.research.program import Program, init_program
+    from hiveloom.runtime.safety import trust
 
     lab = tmp_path / "research-lab"
     shutil.copytree(RESEARCH_LAB, lab, ignore=shutil.ignore_patterns(".hiveloom"))
-    monkeypatch.setattr(ui.registry_mod, "registered", lambda: [])
+    monkeypatch.setattr(ui, "_known_harnesses", lambda: [])
     monkeypatch.setenv("HIVELOOM_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("HIVELOOM_UI_DB", str(tmp_path / "workbench.db"))
     trust.record_trust(lab)
@@ -2300,7 +2211,7 @@ def test_a_running_program_reports_how_far_its_eval_has_got(research_client) -> 
     import threading
     import time
 
-    from hiveloom.research.engine import Engine
+    from hiveloom.evolve.research.engine import Engine
 
     client, lab = research_client
     client.post("/api/harnesses/research-lab/research",
@@ -2478,10 +2389,10 @@ def test_a_key_already_in_the_workbench_file_shows_its_provider_as_added(
 
 def test_a_harness_lists_the_runs_of_the_forks_it_contains(client, harness_copy) -> None:
     """A resumed fork's run lives in the fork's folder; it still belongs in the list."""
-    from hiveloom import fork as fork_mod
-    from hiveloom import runner
     from hiveloom.logging.hive import Hive
     from hiveloom.models.fake import FakeModelProvider, text_response
+    from hiveloom.runtime import fork as fork_mod
+    from hiveloom.runtime import runner
 
     parent_run_id = _real_run(harness_copy)
     with Hive() as hive:
@@ -2501,3 +2412,90 @@ def test_a_harness_lists_the_runs_of_the_forks_it_contains(client, harness_copy)
     assert parent_run_id in by_id and by_id[parent_run_id].get("fork_folder") is None
     assert by_id[resumed.run_id]["fork_folder"] == "probe"
     assert by_id[resumed.run_id]["parent_run_id"] == parent_run_id
+
+
+# --------------------------------------------------------------------- #
+# Autopilot, its test cases, and conversations kept by `hiveloom serve`
+# --------------------------------------------------------------------- #
+def test_autopilot_is_switched_through_the_spec(client: TestClient, harness_copy: Path) -> None:
+    harness_id = client.get("/api/harnesses").json()["harnesses"][0]["id"]
+    url = f"/api/harnesses/{harness_id}/autopilot"
+
+    on = client.put(url, json={"mode": "auto_declarative"}).json()
+    assert (on["config"]["enabled"], on["config"]["mode"]) == (True, "auto_declarative")
+    assert ui.load_spec(harness_copy).evolution.autopilot.enabled is True
+
+    off = client.put(url, json={"mode": "off"}).json()
+    assert (off["config"]["enabled"], off["config"]["mode"]) == (False, "auto_declarative")
+
+    before = (harness_copy / "harness.yaml").read_text(encoding="utf-8")
+    assert client.put(url, json={"mode": "yolo"}).status_code == 400
+    assert client.put(url, json={"mode": "manual", "budget": 9}).status_code == 400
+    assert (harness_copy / "harness.yaml").read_text(encoding="utf-8") == before
+
+
+def test_the_dataset_view_counts_sealed_cases_and_never_shows_them(
+    client: TestClient, harness_copy: Path
+) -> None:
+    from hiveloom.evolve.autopilot.dataset import LivingCase, LivingDataset
+
+    harness_id = client.get("/api/harnesses").json()["harnesses"][0]["id"]
+    url = f"/api/harnesses/{harness_id}/dataset"
+    assert client.get(url).json()["cases"] == []
+
+    dataset = LivingDataset(harness_copy)
+    dataset._write_cases(
+        dataset.working_path,
+        [
+            LivingCase(id="w-1", input="an open case", provenance="harvest_failure"),
+            LivingCase(id="w-2", input="a newer case", provenance="outcome_failure"),
+        ],
+    )
+    dataset._write_cases(
+        dataset.regression_path,
+        [LivingCase(id="r-1", input="THE SEALED CASE", provenance="graduated")],
+    )
+
+    response = client.get(url)
+    assert [case["id"] for case in response.json()["cases"]] == ["w-2", "w-1"]
+    assert response.json()["summary"]["regression_cases"] == 1
+    assert "THE SEALED CASE" not in response.text
+    assert "r-1" not in response.text
+
+
+def test_served_conversations_are_readable_while_the_server_runs(
+    client: TestClient, harness_copy: Path
+) -> None:
+    from hiveloom.serve.stores import HarnessState
+
+    harness_id = client.get("/api/harnesses").json()["harnesses"][0]["id"]
+    url = f"/api/harnesses/{harness_id}/sessions"
+    assert client.get(url).json() == {"ok": True, "sessions": []}
+    root = harness_copy / ".hiveloom" / "serve"
+    assert not root.exists()  # looking does not create a state directory
+
+    state = HarnessState(root)
+    try:
+        session = state.sessions.create(external_id="cust-7", metadata={}, file_ids=[])
+        with state.transaction() as db:
+            turns = [("user", "Summarize this"), ("assistant", "Done")]
+            for number, (role, text) in enumerate(turns):
+                db.execute(
+                    "INSERT INTO messages (message_id, session_id, role, content, input, text, "
+                    "file_ids, status, run_id, artifacts, created_at) "
+                    "VALUES (?, ?, ?, ?, NULL, ?, '[]', 'done', 'run_1', '[]', '2026-12-22')",
+                    (f"msg_{number}", session["session_id"], role, text, text),
+                )
+        rows = client.get(url).json()["sessions"]
+        assert [(row["external_id"], row["messages"]) for row in rows] == [("cust-7", 2)]
+        assert rows[0]["first_message"] == "Summarize this"
+    finally:
+        state.close()
+
+    # and after it stopped
+    messages = client.get(f"{url}/{session['session_id']}").json()["messages"]
+    assert [(item["role"], item["content"]) for item in messages] == [
+        ("user", "Summarize this"),
+        ("assistant", "Done"),
+    ]
+    assert client.get(f"{url}/ses_unknown").json()["messages"] == []

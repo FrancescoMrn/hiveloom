@@ -292,35 +292,6 @@ def propose_improvement(
     )
 
 
-@tool(
-    description=(
-        "Create or replace a standalone one-page HTML interface for a harness and return a "
-        "sandbox-preview artifact. input_kind may be auto, url, text, or file."
-    ),
-    tags=["write", "interface"],
-)
-def create_interface(
-    harness_id: str = "",
-    title: str = "",
-    input_label: str = "",
-    submit_label: str = "Run",
-    input_kind: str = "auto",
-    run_context: dict[str, Any] | None = None,
-) -> ToolResult:
-    data = _service(run_context or {}).create_interface(
-        harness_id,
-        title=title,
-        input_label=input_label,
-        submit_label=submit_label,
-        input_kind=input_kind,
-    )
-    return _result(
-        "interface",
-        data,
-        f"Created a standalone interface for {data['harness_name']!r}.",
-    )
-
-
 # --------------------------------------------------------------------------- #
 # Evolving autonomously (research programs)
 # --------------------------------------------------------------------------- #
@@ -436,3 +407,130 @@ def stop_research(
     data = _service(run_context or {}).stop_research(harness_id, program)
     return _result("research_program", data,
                    f"Asked {program} to stop. " + _research_summary(data))
+
+
+# --------------------------------------------------------------------------- #
+# Autopilot & self-improving bootstrap
+# --------------------------------------------------------------------------- #
+def _autopilot_summary(data: dict[str, Any]) -> str:
+    cfg = data.get("config") or {}
+    ds = data.get("dataset") or {}
+    state = "paused" if data.get("paused") else ("on" if cfg.get("enabled") else "off")
+    return (
+        f"Autopilot for {data.get('harness_name', 'this harness')} is {state} "
+        f"(mode={cfg.get('mode')}, {ds.get('working_cases', 0)} working / "
+        f"{ds.get('regression_cases', 0)} regression cases, "
+        f"cycles={data.get('cycles', 0)}, rollbacks={data.get('rollbacks', 0)})."
+    )
+
+
+@tool(
+    description=(
+        "Read a harness's autonomous self-improvement (autopilot) status: promotion mode, "
+        "living dataset counts (working + sealed regression + tool replay), spent USD budget, "
+        "cycles, rollbacks, and trigger readiness."
+    ),
+    tags=["read", "autopilot"],
+)
+def autopilot_status(
+    harness_id: str = "", run_context: dict[str, Any] | None = None
+) -> ToolResult:
+    data = _service(run_context or {}).autopilot_status(harness_id)
+    return _result("autopilot_status", data, _autopilot_summary(data))
+
+
+@tool(
+    description=(
+        "Trigger one autopilot optimization cycle in the background on a harness's living "
+        "dataset. Only call when the user asks to run autopilot now; it spends model budget."
+    ),
+    tags=["write", "autopilot"],
+)
+def run_autopilot(
+    harness_id: str = "",
+    director: str = "",
+    budget: float = 0.0,
+    rounds: int = 0,
+    run_context: dict[str, Any] | None = None,
+) -> ToolResult:
+    data = _service(run_context or {}).run_autopilot(
+        harness_id, sync=False, director=director, budget=budget, rounds=rounds
+    )
+    return _result(
+        "autopilot_status",
+        data,
+        "Started an autopilot cycle. " + _autopilot_summary(data),
+    )
+
+
+@tool(
+    description="Pause or resume automatic background autopilot triggers on a harness.",
+    tags=["write", "autopilot"],
+)
+def pause_autopilot(
+    paused: bool = True,
+    harness_id: str = "",
+    run_context: dict[str, Any] | None = None,
+) -> ToolResult:
+    data = _service(run_context or {}).pause_autopilot(harness_id, paused=paused)
+    verb = "Paused" if paused else "Resumed"
+    return _result(
+        "autopilot_status",
+        data,
+        f"{verb} autopilot triggers. " + _autopilot_summary(data),
+    )
+
+
+@tool(
+    description=(
+        "Roll back a harness from an autopilot-promoted version to its pre-promotion "
+        "behavioral snapshot."
+    ),
+    tags=["write", "autopilot"],
+)
+def rollback_autopilot(
+    harness_id: str = "",
+    to_version: str = "",
+    run_context: dict[str, Any] | None = None,
+) -> ToolResult:
+    data = _service(run_context or {}).rollback_autopilot(harness_id, to_version=to_version)
+    rb = data.get("rollback") or {}
+    return _result(
+        "autopilot_status",
+        data,
+        f"Rolled back {rb.get('from_version')} -> {rb.get('to_version')}. "
+        + _autopilot_summary(data),
+    )
+
+
+@tool(
+    description=(
+        "Agentically bootstrap a self-improving harness from a loose task description: "
+        "constructs harness.yaml, authors working confined Python helpers, enables "
+        "evolution.autopilot, and seeds working + sealed regression dataset cases."
+    ),
+    tags=["write", "create", "autopilot"],
+)
+def bootstrap_self_improving_harness(
+    name: str,
+    task: str,
+    mode: str = "auto_confirmed",
+    budget: float = 10.0,
+    cycle_budget: float = 1.0,
+    run_context: dict[str, Any] | None = None,
+) -> ToolResult:
+    data = _service(run_context or {}).bootstrap_self_improving_harness(
+        name,
+        task,
+        mode=mode,
+        budget=budget,
+        cycle_budget=cycle_budget,
+    )
+    ds = data.get("dataset") or {}
+    return _result(
+        "harness",
+        data,
+        f"Bootstrapped self-improving harness {data.get('name')!r} "
+        f"({ds.get('working_cases', 0)} working, "
+        f"{ds.get('regression_cases', 0)} regression seeds).",
+    )

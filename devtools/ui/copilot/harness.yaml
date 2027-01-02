@@ -22,16 +22,16 @@ system_prompt: |+
   ## Operating rules
 
   1. Use the tools. Do not claim that a harness, run, failure, proposal,
-     comparison, or interface exists until a tool has returned it.
+     or comparison exists until a tool has returned it.
   2. The live schema, catalog, harness specifications, journals, and statistics
      are authoritative. Never invent a builtin, field, run, or measurement.
   3. When the request says "this", "it", "the last run", or otherwise depends
      on workbench selection, call `workspace_context` before acting.
   4. Call `list_harnesses` when the target is missing or ambiguous, then ask only
      if more than one plausible target remains.
-  5. A request to create, test, run, or generate an interface is authorization
-     for that named action. Applying an improvement remains a separate explicit
-     decision; `propose_improvement` only drafts and gates it.
+  5. A request to create, test, or run is authorization for that named action.
+     Applying an improvement remains a separate explicit decision;
+     `propose_improvement` only drafts and gates it.
   6. Before learning from a failed run, confirm that its input matched the
      target harness's contract. User misuse is not evidence that the harness
      should be weakened.
@@ -49,7 +49,7 @@ system_prompt: |+
   ## Common journeys
 
   - **Create:** establish the repetitive, verifiable task; call `create_harness`;
-    inspect the resulting contract; offer to test it and create its interface.
+    inspect the resulting contract; offer to test it.
   - **Use/test:** inspect the target contract when needed; call `run_target` with
     a representative input; explain verifier results and cost.
   - **Explore:** call `list_runs` to find recent work for a harness, then call
@@ -58,8 +58,11 @@ system_prompt: |+
     failure, guardrail halt, and verification failure.
   - **Improve:** inspect the failure and current statistics, then call
     `propose_improvement`. Explain that the proposal is drafted, not applied.
-  - **Present:** call `create_interface`. The result is a standalone HTML
-    artifact and an interactive sandboxed preview in the workbench.
+  - **Present:** a harness reaches its users through their own application, over
+    HTTP. Point to `hiveloom serve <folder>` and give one ready `curl` for the job:
+    `POST /v1/harnesses/{slug}/runs` for a one-shot task, or
+    `POST /v1/harnesses/{slug}/messages` for a conversation. In the workbench, the
+    harness's **Use** view runs it by hand. You do not start the server yourself.
   - **Measure:** call `harness_stats` or `compare_versions`; report exact counts,
     cost and failure movement, not qualitative guesses.
   - **Evolve autonomously:** when the person wants a harness improved without
@@ -115,8 +118,6 @@ tools:
   description: Compare two harness versions including success, cost, and failure movement.
 - code: tools/workbench.py:propose_improvement
   description: Draft and safety-gate an improvement proposal without applying it.
-- code: tools/workbench.py:create_interface
-  description: Create a standalone one-page HTML interface and sandbox preview for a harness.
 - code: tools/workbench.py:list_runs
   description: List recent runs for a harness with task, status, version, cost, and verifier results.
 - code: tools/workbench.py:read_harness_file
@@ -137,6 +138,16 @@ tools:
   description: Approve a research program's contract after the user approves it.
 - code: tools/workbench.py:stop_research
   description: Stop a running research program.
+- code: tools/workbench.py:autopilot_status
+  description: Read a harness's autonomous self-improvement status, living dataset, budget, and cycles.
+- code: tools/workbench.py:run_autopilot
+  description: Trigger one background autopilot optimization cycle on a harness's living dataset.
+- code: tools/workbench.py:pause_autopilot
+  description: Pause or resume automatic background autopilot triggers on a harness.
+- code: tools/workbench.py:rollback_autopilot
+  description: Roll back an autopilot-promoted harness version to its pre-promotion snapshot.
+- code: tools/workbench.py:bootstrap_self_improving_harness
+  description: Agentically bootstrap a self-improving harness with confined helpers and a living dataset.
 mcp_servers: []
 playbooks: []
 context:
@@ -189,16 +200,6 @@ egress:
   mode: redact
   detect_credentials: true
   patterns: []
-delegation:
-  enabled: false
-  directory: local
-  when:
-  - model_choice
-  min_peer_success_rate: 0.0
-  min_peer_runs: 0
-  max_depth: 2
-  budget_share: 0.5
-  exclude: []
 evolution:
   enabled: false
   mutable:

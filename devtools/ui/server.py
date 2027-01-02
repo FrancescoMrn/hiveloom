@@ -8,12 +8,12 @@ the machine where you are actually building harnesses. Keeping them apart is
 what lets the framework stay small and dependency-light for everyone who never
 opens a UI.
 
-Why this exists rather than ``hiveloom serve``: that server is deliberately
-*one* harness's deployment front door, scoped to a single directory and hardened
-for a remote caller. The workbench is the opposite shape — a local tool spanning
-the whole registry, where creating a harness, editing its spec, running it, and
-reading its history are one continuous activity. So this composes hiveloom's own
-public modules (``registry``, ``construct``, ``runner``, ``catalog``, ``Hive``,
+Why this exists rather than ``hiveloom serve``: that server is a deployment
+front door, hardened for a remote caller, that only runs the harnesses it was
+given. The workbench is the opposite shape — a local tool spanning
+every harness you work on, where creating a harness, editing its spec, running
+it, and reading its history are one continuous activity. So this composes
+hiveloom's own public modules (``construct``, ``runner``, ``catalog``, ``Hive``,
 ``evolve``) rather than wrapping the HTTP server, and reimplements none of them.
 
 Safety is not relaxed for being local. The trust gate still applies: a harness
@@ -37,13 +37,13 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import html
 import json
 import os
 import queue
 import re
 import shutil
 import sqlite3
+import subprocess
 import threading
 import traceback
 import uuid
@@ -52,19 +52,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+# Module paths as of hiveloom 1.3: the launcher accepts any version from its
+# MIN_HIVELOOM on, and later versions keep these paths importable.
 from hiveloom import catalog as catalog_mod
 from hiveloom import construct
 from hiveloom import paths as paths_mod
-from hiveloom import registry as registry_mod
 from hiveloom import runner as runner_mod
 from hiveloom import trust as trust_mod
-from hiveloom.errors import HiveloomError
+from hiveloom.errors import HiveloomError, SpecError
 from hiveloom.evolve import analyzer as evolve_mod
 from hiveloom.evolve import proposals as proposals_mod
 from hiveloom.fork import (
@@ -114,13 +116,12 @@ _MAX_COPILOT_FILE_BYTES = 256 * 1024
 # The distribution's version, read from here by its build backend so there is
 # one place to bump. Independent of ``hiveloom``'s: the workbench is released on
 # its own cadence and only ever depends on the framework's public API.
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # The oldest framework this workbench runs against: it calls APIs hiveloom
-# 1.3.0 introduced (workbench providers and `providers.yaml`, legacy and
-# restricted model flags, construction steps with version hashes). The
-# launcher skips an older install; this catches a direct `python server.py`.
-MIN_HIVELOOM = (1, 3, 0)
+# 2.0.0 introduced (autopilot, bootstrap, served conversations). The launcher
+# skips an older install; this catches a direct `python server.py`.
+MIN_HIVELOOM = (2, 0, 0)
 
 
 def _require_hiveloom() -> None:
@@ -167,6 +168,50 @@ def _workbench_home() -> Path:
     if _is_source_checkout():
         return _PACKAGE_DIR / ".hiveloom"
     return paths_mod.hiveloom_home() / "workbench"
+
+
+def _known_file() -> Path:
+    """Where the workbench remembers the harness folders it created or forked.
+
+    Up to 1.4 the framework's harness registry owned this file. Keeping its
+    path and shape is what keeps an existing rail populated after an upgrade.
+    """
+    return paths_mod.hiveloom_home() / "registry.yaml"
+
+
+def _known_harnesses() -> list[str]:
+    path = _known_file()
+    if not path.is_file():
+        return []
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise SpecError(f"malformed harness list {path}: {exc}") from exc
+    entries = data.get("harnesses", []) if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        raise SpecError(f"malformed harness list {path}: 'harnesses' must be a list of paths")
+    return entries
+
+
+def _write_known(entries: list[str]) -> None:
+    path = _known_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, yaml.safe_dump({"harnesses": entries}, sort_keys=False))
+
+
+def _remember_harness(directory: str | Path) -> None:
+    """Keep offering a harness folder after a restart. Remembering is not trusting."""
+    resolved = str(Path(directory).resolve())
+    entries = _known_harnesses()
+    if resolved not in entries:
+        _write_known([*entries, resolved])
+
+
+def _forget_harness(directory: str | Path) -> None:
+    resolved = str(Path(directory).resolve())
+    entries = _known_harnesses()
+    if resolved in entries:
+        _write_known([entry for entry in entries if entry != resolved])
 
 
 def _copilot_dir() -> Path:
@@ -613,6 +658,21 @@ def _slug(name: str) -> str:
     return cleaned or "harness"
 
 
+def _git_branch(directory: Path) -> str | None:
+    """The checked-out branch of the repository *directory* is in, if any."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(directory), "branch", "--show-current"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() or None if done.returncode == 0 else None
+
+
 def _engine_owned(relative: Path) -> bool:
     """A harness copy the engine keeps under ``.hiveloom/``, other than a fork.
 
@@ -651,16 +711,16 @@ def _scan_harnesses(scan_dirs: list[str]) -> list[str]:
 def _catalog(
     extra_dirs: list[str], scan_dirs: list[str] | None = None
 ) -> dict[str, dict[str, Any]]:
-    """Every harness the UI offers: registry, scans, and explicit ``--dir`` ones.
+    """Every harness the UI offers: remembered, scanned, and explicit ``--dir`` ones.
 
-    Re-read per request. The registry is a small local YAML file, and the
+    Re-read per request. The remembered list is a small local YAML file, and the
     alternative — caching — means creating a harness in the UI does not show it
     until a restart, which is the opposite of what a workbench should do.
 
     Ids come from the harness name, except where a name is not unique: a fork
     copies its parent's name, so two folders sharing one is the normal case.
     Those rows fall back to their folder, which makes the id stable no matter
-    what order the registry happens to list them in — and keeps the parent's
+    what order they happen to be listed in — and keeps the parent's
     plain id when its folder is named after it, as it usually is.
     """
     rows: list[dict[str, Any]] = []
@@ -722,8 +782,8 @@ def _catalog(
             }
         )
 
-    for entry in registry_mod.registered():
-        read(entry.path, explicit=False)
+    for path in _known_harnesses():
+        read(path, explicit=False)
     for directory in _scan_harnesses(scan_dirs or []):
         read(directory, explicit=True)
     for directory in extra_dirs:
@@ -1469,7 +1529,7 @@ class _CopilotWorkbench:
             raise
 
         try:
-            registry_mod.register(directory)
+            _remember_harness(directory)
             trust_mod.record_trust(directory)
             created = next(
                 (
@@ -1486,7 +1546,7 @@ class _CopilotWorkbench:
             # are part of its commit, so a failure in either cannot leave a
             # valid-looking but half-attached harness behind.
             try:
-                registry_mod.unregister(directory)
+                _forget_harness(directory)
             except Exception:  # noqa: BLE001 - cleanup is best effort
                 pass
             trust_mod.revoke_trust(directory)
@@ -1592,22 +1652,12 @@ class _CopilotWorkbench:
                         "detail": payload.get("content"),
                     }
                 )
-        finished = next(
-            (event for event in reversed(events) if event.get("type") == "run_finished"),
-            None,
-        )
-        finish_payload = (finished or {}).get("payload") or {}
         return {
             "run": run,
             "evidence": evidence,
             "lineage": lineage,
             "integrity": verify_chain(trace_path).summary() if trace_path.is_file() else None,
             "event_count": len(events),
-            # What this run handed to a peer, and which peers it could only
-            # name. The copilot answers "why did this cost that much" with it.
-            "delegations": finish_payload.get("delegations") or [],
-            "referrals": finish_payload.get("referrals") or [],
-            "delegated_cost_usd": finish_payload.get("delegated_cost_usd") or 0.0,
         }
 
     def list_runs(self, harness_id: str = "", limit: int = 10) -> dict[str, Any]:
@@ -1730,49 +1780,140 @@ class _CopilotWorkbench:
         return {"harness_id": entry["id"], "harness_name": entry["name"],
                 **research.overview(entry["path"])}
 
-    def create_interface(
-        self,
-        harness_id: str,
-        *,
-        title: str,
-        input_label: str,
-        submit_label: str,
-        input_kind: str,
-    ) -> dict[str, Any]:
+    # -- autopilot & agentic bootstrap ------------------------------------- #
+    def autopilot_status(self, harness_id: str = "") -> dict[str, Any]:
+        from hiveloom.evolve import autopilot
+
         entry = self._entry(harness_id)
-        spec = load_spec(harness_path(entry["path"]))
-        inferred = _input_contract(spec.description, spec.system_prompt)
-        kind = input_kind.strip().lower() or "auto"
-        if kind == "auto":
-            kind = inferred["kind"]
-        if kind not in {"url", "text", "file"}:
-            raise ValueError("input_kind must be auto, url, text, or file")
-        contract = {
-            **inferred,
-            "kind": kind,
-            "label": input_label.strip() or inferred["label"],
-        }
-        html_text = _standalone_interface_html(
-            harness_id=entry["id"],
-            harness_name=spec.name,
-            title=title.strip() or spec.name.replace("-", " ").title(),
-            description=spec.description,
-            submit_label=submit_label.strip() or "Run",
-            contract=contract,
-        )
-        target = Path(entry["path"]) / "interfaces" / "default" / "index.html"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        previous = target.read_bytes() if target.exists() else None
-        atomic_write_text(target, html_text)
         return {
             "harness_id": entry["id"],
-            "harness_name": spec.name,
-            "harness_version_hash": spec_version_hash(spec, Path(entry["path"])),
-            "path": str(target),
-            "contract": contract,
-            "html": html_text,
-            "sha256": hashlib.sha256(html_text.encode()).hexdigest(),
-            "replaced_sha256": hashlib.sha256(previous).hexdigest() if previous else None,
+            "harness_name": entry["name"],
+            **autopilot.autopilot_status(entry["path"]),
+        }
+
+    def run_autopilot(
+        self,
+        harness_id: str = "",
+        *,
+        sync: bool = False,
+        director: str = "",
+        budget: float = 0.0,
+        rounds: int = 0,
+    ) -> dict[str, Any]:
+        from hiveloom.evolve import autopilot
+
+        entry = self._research_entry(harness_id)
+        if not sync:
+            spawned = autopilot.spawn_autopilot_worker(entry["path"])
+            return {
+                "harness_id": entry["id"],
+                "harness_name": entry["name"],
+                **autopilot.autopilot_status(entry["path"]),
+                "spawned": spawned,
+            }
+        outcome = autopilot.run_autopilot_cycle(
+            entry["path"],
+            director_model=director or None,
+            budget_usd=budget or None,
+            rounds=rounds or None,
+        )
+        return {
+            "harness_id": entry["id"],
+            "harness_name": entry["name"],
+            **autopilot.autopilot_status(entry["path"]),
+            "outcome": outcome,
+        }
+
+    def pause_autopilot(self, harness_id: str = "", *, paused: bool = True) -> dict[str, Any]:
+        from hiveloom.evolve import autopilot
+
+        entry = self._entry(harness_id)
+        autopilot.pause_autopilot(entry["path"], paused=paused)
+        return {
+            "harness_id": entry["id"],
+            "harness_name": entry["name"],
+            **autopilot.autopilot_status(entry["path"]),
+        }
+
+    def rollback_autopilot(self, harness_id: str = "", *, to_version: str = "") -> dict[str, Any]:
+        from hiveloom.evolve import autopilot
+
+        entry = self._research_entry(harness_id)
+        rollback = autopilot.manual_rollback(entry["path"], to_version=to_version or None)
+        return {
+            "harness_id": entry["id"],
+            "harness_name": entry["name"],
+            **autopilot.autopilot_status(entry["path"]),
+            "rollback": rollback,
+        }
+
+    def bootstrap_self_improving_harness(
+        self,
+        name: str,
+        task: str,
+        *,
+        mode: str = "auto_confirmed",
+        budget: float = 10.0,
+        cycle_budget: float = 1.0,
+        builder_model: str = "",
+        executor_model: str = "",
+    ) -> dict[str, Any]:
+        from typing import cast
+
+        from hiveloom.harness.bootstrap import bootstrap_harness
+        from hiveloom.spec.schema import AutopilotMode
+
+        if self._creation_root is None:
+            raise ValueError("this workbench has no writable harness root")
+        clean_name = _slug(name)
+        if not clean_name:
+            raise ValueError("name must contain at least one letter or digit")
+        if mode not in ("manual", "auto_declarative", "auto_confirmed"):
+            raise ValueError("mode must be manual, auto_declarative, or auto_confirmed")
+
+        directory = (self._creation_root / clean_name).resolve()
+        if directory.parent != self._creation_root:
+            raise ValueError("the harness name does not resolve inside the creation root")
+        if directory.exists():
+            raise ValueError(f"a file or directory already exists at {directory}")
+
+        receipt = bootstrap_harness(
+            task,
+            directory,
+            builder_model=builder_model or None,
+            executor_model=executor_model or None,
+            autopilot_mode=cast(AutopilotMode, mode),
+            max_total_usd=float(budget),
+            max_usd_per_cycle=float(cycle_budget),
+        )
+        try:
+            _remember_harness(directory)
+            trust_mod.record_trust(directory)
+            created = next(
+                (
+                    row
+                    for row in self._catalog().values()
+                    if Path(row["path"]).resolve() == directory
+                ),
+                None,
+            )
+            if created is None:
+                raise RuntimeError(
+                    "the bootstrapped harness was not discoverable after registration"
+                )
+        except Exception:
+            try:
+                _forget_harness(directory)
+            except Exception:  # noqa: BLE001
+                pass
+            trust_mod.revoke_trust(directory)
+            if directory.exists():
+                shutil.rmtree(directory)
+            raise
+        return {
+            **self.inspect_harness(created["id"]),
+            "autopilot": receipt["autopilot"],
+            "dataset": receipt["dataset"],
         }
 
 
@@ -1799,41 +1940,6 @@ def _input_contract(description: str, system_prompt: str) -> dict[str, str]:
         "help": description or "Describe the task to run.",
         "placeholder": "What should this harness do?",
     }
-
-
-def _standalone_interface_html(
-    *,
-    harness_id: str,
-    harness_name: str,
-    title: str,
-    description: str,
-    submit_label: str,
-    contract: dict[str, str],
-) -> str:
-    """A dependency-free interface that works in the sandbox bridge or at /run."""
-    field_type = "url" if contract["kind"] == "url" else "text"
-    field = (
-        '<input id="task" type="file" required>'
-        if contract["kind"] == "file"
-        else (
-            f'<input id="task" type="{field_type}" required '
-            f'placeholder="{html.escape(contract["placeholder"], quote=True)}">'
-        )
-    )
-    config = json.dumps({"harnessId": harness_id, "kind": contract["kind"]})
-    template = Path(__file__).with_name("interface-template.html").read_text(encoding="utf-8")
-    replacements = {
-        "__TITLE__": html.escape(title),
-        "__DESCRIPTION__": html.escape(description),
-        "__FIELD__": field,
-        "__INPUT_LABEL__": html.escape(contract["label"]),
-        "__INPUT_HELP__": html.escape(contract["help"]),
-        "__SUBMIT_LABEL__": html.escape(submit_label),
-        "__HARNESS_NAME__": html.escape(harness_name),
-        "__CONFIG__": config,
-    }
-    marker_pattern = re.compile("|".join(re.escape(marker) for marker in replacements))
-    return marker_pattern.sub(lambda match: replacements[match.group(0)], template)
 
 
 # --------------------------------------------------------------------- #
@@ -1924,11 +2030,37 @@ def build_app(
                 # name it instead of saying "the default".
                 "strong_model": f"claude/{DEFAULT_STRONG_MODEL}",
                 "version_hash": spec_version_hash(spec, copilot_dir),
+                # Harnesses live in Git beside the code that calls them.
+                "git_branch": await asyncio.to_thread(_git_branch, creation_root),
+                # Written into the composer, to be changed before they are sent.
+                "starters": [
+                    {
+                        "icon": "ph-receipt",
+                        "title": "Read documents into records",
+                        "prompt": "Create a harness that reads a supplier invoice and returns the "
+                        "supplier, invoice number, date, currency, line items and total as JSON. "
+                        "The line items must add up to the total.",
+                    },
+                    {
+                        "icon": "ph-tray",
+                        "title": "Sort incoming requests",
+                        "prompt": "Create a harness that reads a customer message and returns its "
+                        "category (billing, bug, account or other), its urgency (low, normal or "
+                        "high) and one sentence that says why.",
+                    },
+                    {
+                        "icon": "ph-scales",
+                        "title": "Check against a policy",
+                        "prompt": "Create a harness that checks an expense claim against our "
+                        "travel policy, returns approved or rejected, and quotes the rule every "
+                        "rejected item breaks.",
+                    },
+                ],
+                # Sent as they are; `needs` is what must be selected to offer one.
                 "suggestions": [
-                    "Create a harness that extracts structured data from a document",
-                    "Explain why the selected run failed",
-                    "Compare the latest versions of this harness",
-                    "Create a simple web interface for this harness",
+                    {"text": "Explain why the selected run failed", "needs": "run"},
+                    {"text": "Compare the latest versions of this harness", "needs": "harness"},
+                    {"text": "Show me how my backend can call this harness", "needs": "harness"},
                 ],
             }
         )
@@ -2096,22 +2228,6 @@ def build_app(
                 yield item + "\n"
 
         return StreamingResponse(stream(), media_type="application/x-ndjson")
-
-    @_guarded
-    async def get_interface(request: Request) -> Response:
-        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
-        path = Path(entry["path"]) / "interfaces" / "default" / "index.html"
-        if not path.is_file():
-            return JSONResponse({"exists": False, "harness_id": entry["id"], "html": ""})
-        return JSONResponse(
-            {
-                "exists": True,
-                "harness_id": entry["id"],
-                "path": str(path),
-                "html": await asyncio.to_thread(path.read_text, encoding="utf-8"),
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            }
-        )
 
     # ---------------- harnesses ---------------- #
     def _research_attention(entry: dict[str, Any]) -> dict[str, int] | None:
@@ -2486,9 +2602,7 @@ def build_app(
 
         NDJSON rather than SSE because it is the format `hiveloom run --stream`
         and `hiveloom serve` already emit, so the UI learns one event
-        vocabulary that matches what the CLI prints. (The HTTP control plane
-        streams the same frames over SSE — same vocabulary, different
-        transport.)
+        vocabulary that matches what the CLI prints.
         """
         # The workbench's keys, before a provider is built rather than only
         # when the directory is asked for: a run must not depend on the browser
@@ -2802,13 +2916,6 @@ def build_app(
                     for point in fork_points(events)
                 ],
                 "artifacts": finish_payload.get("artifacts") or [],
-                # Delegation receipts, read back off the same recorded
-                # `run_finished` event the artifacts come from. `lineage`
-                # already carries `children`, so a delegated child is
-                # reachable from its parent without a second query.
-                "delegations": finish_payload.get("delegations") or [],
-                "referrals": finish_payload.get("referrals") or [],
-                "delegated_cost_usd": finish_payload.get("delegated_cost_usd") or 0.0,
             }
 
         return JSONResponse(await asyncio.to_thread(work))
@@ -2928,10 +3035,10 @@ def build_app(
                 model_provider=body.get("provider") or None,
                 allow_drift=bool(body.get("allow_drift")),
             )
-            # Registered on creation for the same reason `create_harness`
-            # registers: a fork you cannot find is a fork you did not make. The
+            # Remembered on creation for the same reason `create_harness`
+            # remembers: a fork you cannot find is a fork you did not make. The
             # catalog disambiguates it from the parent it shares a name with.
-            registry_mod.register(str(result.directory))
+            _remember_harness(result.directory)
             return {
                 "ok": True,
                 "directory": str(result.directory),
@@ -3087,8 +3194,8 @@ def build_app(
         """Draft a gated evolution proposal from this harness's failures.
 
         Drafts only. Applying is a separate, explicit call — the same split the
-        CLI and the control plane enforce, because an agent that can both
-        propose and apply its own changes has no gate at all.
+        CLI enforces, because an agent that can both propose and apply its own
+        changes has no gate at all.
 
         ``from_parent`` analyses the parent run's version instead of the one on
         disk. This screen is where forks are made, so it is also where the
@@ -3273,6 +3380,181 @@ def build_app(
         await asyncio.to_thread(research.stop, entry["path"], request.path_params["name"])
         return JSONResponse({"ok": True})
 
+    # ---------------- autopilot & bootstrap ---------------- #
+    @_guarded
+    async def get_autopilot(request: Request) -> Response:
+        from hiveloom.evolve import autopilot
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        return JSONResponse(await asyncio.to_thread(autopilot.autopilot_status, entry["path"]))
+
+    @_guarded
+    async def put_autopilot(request: Request) -> Response:
+        """Turn autopilot off, or on with one of its promotion modes."""
+        from hiveloom.evolve import autopilot
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        body = json.loads(await request.body() or b"{}")
+        unknown = sorted(set(body) - {"mode"})
+        if unknown:
+            raise ValueError(f"unknown fields: {unknown}")
+        mode = body.get("mode")
+        if mode not in ("off", "manual", "auto_declarative", "auto_confirmed"):
+            raise ValueError("mode must be off, manual, auto_declarative or auto_confirmed")
+
+        def work() -> dict[str, Any]:
+            if mode != "off":
+                construct.set_value(entry["path"], "evolution.autopilot.mode", mode)
+            construct.set_value(entry["path"], "evolution.autopilot.enabled", mode != "off")
+            return autopilot.autopilot_status(entry["path"])
+
+        return JSONResponse(await asyncio.to_thread(work))
+
+    @_guarded
+    async def get_dataset(request: Request) -> Response:
+        """The test cases autopilot learns from.
+
+        The sealed regression cases are only counted: nobody who shapes the
+        harness should see what confirms it.
+        """
+        from hiveloom.evolve.autopilot.dataset import LivingDataset
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+
+        def work() -> dict[str, Any]:
+            dataset = LivingDataset(entry["path"])
+            contract = dataset.load_contract()
+            cases = [case.model_dump(mode="json") for case in dataset.working()]
+            return {
+                "ok": True,
+                "summary": dataset.summary(),
+                "criteria": [
+                    {"id": item.id, "says": item.says}
+                    for item in (contract.criteria if contract is not None else [])
+                ],
+                "cases": cases[::-1][:200],
+            }
+
+        return JSONResponse(await asyncio.to_thread(work))
+
+    # ---------------- conversations of a served harness ---------------- #
+    def _serve_state(entry: dict[str, Any]) -> Path:
+        return harness_path(entry["path"]).parent / ".hiveloom" / "serve"
+
+    @_guarded
+    async def list_sessions(request: Request) -> Response:
+        from hiveloom.serve.stores import peek_sessions
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        sessions = await asyncio.to_thread(peek_sessions, _serve_state(entry))
+        return JSONResponse({"ok": True, "sessions": sessions})
+
+    @_guarded
+    async def get_session(request: Request) -> Response:
+        from hiveloom.serve.stores import peek_messages
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        session_id = request.path_params["session_id"]
+        messages = await asyncio.to_thread(peek_messages, _serve_state(entry), session_id)
+        return JSONResponse({"ok": True, "session_id": session_id, "messages": messages})
+
+    @_guarded
+    async def run_autopilot_endpoint(request: Request) -> Response:
+        from hiveloom.evolve import autopilot
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        body = json.loads(await request.body() or b"{}")
+        unknown = sorted(set(body) - {"sync", "director", "budget", "rounds"})
+        if unknown:
+            raise ValueError(f"unknown fields: {unknown}")
+        refusal = await asyncio.to_thread(_trust_error, entry)
+        if refusal is not None:
+            return refusal
+        if not bool(body.get("sync", False)):
+            spawned = await asyncio.to_thread(autopilot.spawn_autopilot_worker, entry["path"])
+            return JSONResponse({"ok": True, **spawned}, status_code=202)
+        outcome = await asyncio.to_thread(
+            autopilot.run_autopilot_cycle,
+            entry["path"],
+            director_model=body.get("director") or None,
+            budget_usd=float(body["budget"]) if body.get("budget") else None,
+            rounds=int(body["rounds"]) if body.get("rounds") else None,
+        )
+        return JSONResponse(outcome)
+
+    @_guarded
+    async def pause_autopilot_endpoint(request: Request) -> Response:
+        from hiveloom.evolve import autopilot
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        return JSONResponse(
+            await asyncio.to_thread(autopilot.pause_autopilot, entry["path"], paused=True)
+        )
+
+    @_guarded
+    async def resume_autopilot_endpoint(request: Request) -> Response:
+        from hiveloom.evolve import autopilot
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        return JSONResponse(
+            await asyncio.to_thread(autopilot.pause_autopilot, entry["path"], paused=False)
+        )
+
+    @_guarded
+    async def rollback_autopilot_endpoint(request: Request) -> Response:
+        from hiveloom.evolve import autopilot
+
+        entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
+        body = json.loads(await request.body() or b"{}")
+        unknown = sorted(set(body) - {"to_version"})
+        if unknown:
+            raise ValueError(f"unknown fields: {unknown}")
+        refusal = await asyncio.to_thread(_trust_error, entry)
+        if refusal is not None:
+            return refusal
+        res = await asyncio.to_thread(
+            autopilot.manual_rollback,
+            entry["path"],
+            to_version=body.get("to_version") or None,
+        )
+        return JSONResponse(res)
+
+    @_guarded
+    async def bootstrap_endpoint(request: Request) -> Response:
+        body = json.loads(await request.body() or b"{}")
+        unknown = sorted(
+            set(body)
+            - {
+                "name",
+                "task",
+                "mode",
+                "budget",
+                "cycle_budget",
+                "builder_model",
+                "executor_model",
+            }
+        )
+        if unknown:
+            raise ValueError(f"unknown fields: {unknown}")
+
+        def work() -> dict[str, Any]:
+            workbench = _CopilotWorkbench(
+                catalog=catalog,
+                resolve=resolve,
+                creation_root=creation_root,
+            )
+            return workbench.bootstrap_self_improving_harness(
+                str(body.get("name") or ""),
+                str(body.get("task") or ""),
+                mode=str(body.get("mode") or "auto_confirmed"),
+                budget=float(body.get("budget") or 10.0),
+                cycle_budget=float(body.get("cycle_budget") or 1.0),
+                builder_model=str(body.get("builder_model") or ""),
+                executor_model=str(body.get("executor_model") or ""),
+            )
+
+        return JSONResponse(await asyncio.to_thread(work), status_code=201)
+
     @_guarded
     async def get_proposal(request: Request) -> Response:
         proposal_id = request.path_params["proposal_id"]
@@ -3382,9 +3664,9 @@ def build_app(
         still resolves when someone reads the run back a week later, rather
         than a blob that only existed in a browser tab.
 
-        `safe_path` is the same containment chokepoint the file tools and the
-        control plane's `input_file` go through: an upload cannot escape the
-        harness directory, and cannot land in `.hiveloom/` or on a `.env`.
+        `safe_path` is the same containment chokepoint the file tools go
+        through: an upload cannot escape the harness directory, and cannot land
+        in `.hiveloom/` or on a `.env`.
         """
         entry = await asyncio.to_thread(resolve, request.path_params["harness_id"])
         body = json.loads(await request.body() or b"{}")
@@ -3488,6 +3770,7 @@ def build_app(
             methods=["DELETE"],
         ),
         Route("/api/harnesses", list_harnesses, methods=["GET"]),
+        Route("/api/harnesses/bootstrap", bootstrap_endpoint, methods=["POST"]),
         Route("/api/catalog", get_catalog, methods=["GET"]),
         Route("/api/providers", list_providers, methods=["GET"]),
         Route("/api/workbench/providers", get_workbench_providers, methods=["GET"]),
@@ -3507,7 +3790,6 @@ def build_app(
         Route("/api/harnesses/{harness_id}/model", put_model, methods=["PUT"]),
         Route("/api/harnesses/{harness_id}/validate", validate_endpoint, methods=["POST"]),
         Route("/api/harnesses/{harness_id}/run", run_endpoint, methods=["POST"]),
-        Route("/api/harnesses/{harness_id}/interface", get_interface, methods=["GET"]),
         Route("/api/harnesses/{harness_id}/runs", list_runs, methods=["GET"]),
         Route(
             "/api/harnesses/{harness_id}/runs/{run_id}/alias", put_run_alias, methods=["PUT"]
@@ -3521,6 +3803,31 @@ def build_app(
             "/api/harnesses/{harness_id}/evolve/propose", propose_evolution, methods=["POST"]
         ),
         Route("/api/harnesses/{harness_id}/proposals", list_proposals, methods=["GET"]),
+        Route("/api/harnesses/{harness_id}/dataset", get_dataset, methods=["GET"]),
+        Route("/api/harnesses/{harness_id}/sessions", list_sessions, methods=["GET"]),
+        Route("/api/harnesses/{harness_id}/sessions/{session_id}", get_session, methods=["GET"]),
+        Route("/api/harnesses/{harness_id}/autopilot", get_autopilot, methods=["GET"]),
+        Route("/api/harnesses/{harness_id}/autopilot", put_autopilot, methods=["PUT"]),
+        Route(
+            "/api/harnesses/{harness_id}/autopilot/run",
+            run_autopilot_endpoint,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/harnesses/{harness_id}/autopilot/pause",
+            pause_autopilot_endpoint,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/harnesses/{harness_id}/autopilot/resume",
+            resume_autopilot_endpoint,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/harnesses/{harness_id}/autopilot/rollback",
+            rollback_autopilot_endpoint,
+            methods=["POST"],
+        ),
         Route("/api/harnesses/{harness_id}/research", list_research, methods=["GET"]),
         Route("/api/harnesses/{harness_id}/research", create_research, methods=["POST"]),
         Route("/api/harnesses/{harness_id}/research/{name}", get_research, methods=["GET"]),
@@ -3631,7 +3938,7 @@ def main() -> int:
         action="append",
         default=[],
         dest="dirs",
-        help="Harness dir to offer beyond the registry (repeatable).",
+        help="Harness dir to offer for this process (repeatable).",
     )
     parser.add_argument(
         "--scan-dir",

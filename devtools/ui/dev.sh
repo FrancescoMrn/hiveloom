@@ -8,7 +8,7 @@
 #
 #   devtools/ui/dev.sh [--showcase] [--dir HARNESS ...] [--scan-dir ROOT ...] [--host 0.0.0.0]
 #
-# Harnesses come from the registry and a recursive scan of this checkout's
+# Harnesses come from the ones the workbench created and a recursive scan of this checkout's
 # `harnesses/` directory. --dir adds one harness for this process;
 # --scan-dir adds another recursively discovered tree.
 #
@@ -53,8 +53,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$SHOWCASE" == 1 ]]; then
-  # The showcase has a home of its own, so its seeded history and the peer it
-  # registers never reach your Hive or registry — and the checkout's empty
+  # The showcase has a home of its own, so its seeded history never
+  # reaches your Hive or your list of harnesses — and the checkout's empty
   # `harnesses/`, which share the showcase's ids, stay out of the rail.
   uv run python devtools/ui/showcase.py
   export HIVELOOM_HOME="$UI/.hiveloom/showcase/home"

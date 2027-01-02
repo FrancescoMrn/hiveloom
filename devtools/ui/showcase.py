@@ -34,9 +34,9 @@ charter budget, so nothing here can run away. `--model` picks another
 OpenRouter model.
 
 Everything lands in `devtools/ui/.hiveloom/showcase/` (gitignored): the copies
-under `harnesses/`, and a `home/` of their own — Hive, trust store, registry —
-so the seeded history never mixes with your own runs of the same harnesses,
-which share their ids. A reset keeps the home's `.env` and the providers you
+under `harnesses/`, and a `home/` of their own — Hive, trust store, list of
+known harnesses — so the seeded history never mixes with your own runs of the
+same harnesses, which share their ids. A reset keeps the home's `.env` and the providers you
 set up in Settings → Models, so the workbench keeps its keys.
 """
 
@@ -62,7 +62,7 @@ DEFAULT_MODEL = "openrouter/deepseek/deepseek-v4.1-flash"
 # Survives --reset: what the person configured, not what the seed produced.
 KEEP = [Path(".env"), Path("workbench") / "providers.json"]
 
-# A task each demo answers, shown in its interface to copy or adapt.
+# A task each demo answers.
 EXAMPLES = {
     "ticket-triage": "Triage all currently open tickets.",
     "ranked-retrieval": (
@@ -202,36 +202,6 @@ SCENARIOS = {"ticket-triage": ticket_triage, "ranked-retrieval": ranked_retrieva
              "log-forensics": log_forensics}
 
 
-def interfaces() -> None:
-    """Give every showcase harness the page the copilot's create_interface writes.
-
-    The page is a template filled from the spec, no model involved, so the Use
-    tab opens a runnable page instead of the "ask the copilot" explanation.
-    """
-    import importlib.util
-
-    loader = importlib.util.spec_from_file_location(
-        "hiveloom_ui_server", Path(__file__).with_name("server.py"))
-    server = importlib.util.module_from_spec(loader)
-    loader.loader.exec_module(server)
-    ids = {entry["path"]: entry["id"] for entry in server._catalog([], [str(HARNESSES)]).values()}
-    for relative, example in EXAMPLES.items():
-        directory = HARNESSES / relative
-        spec = server.load_spec(server.harness_path(directory))
-        page = server._standalone_interface_html(
-            harness_id=ids[str(directory.resolve())],
-            harness_name=spec.name,
-            title=spec.name.replace("-", " ").title(),
-            description=spec.description,
-            submit_label="Run",
-            contract={"kind": "text", "label": "Task", "placeholder": example,
-                      "help": f"For example: {example}"},
-        )
-        target = directory / "interfaces" / "default" / "index.html"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(page, encoding="utf-8")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--reset", action="store_true", help="discard the showcase and reseed")
@@ -247,7 +217,6 @@ def main() -> int:
     if args.reset:
         shutil.rmtree(ROOT, ignore_errors=True)
     if DONE.is_file():
-        interfaces()
         print(f"showcase already seeded at {ROOT} (--reset to reseed)")
         return 0
     # A half-seeded showcase from an interrupted run is not worth resuming.
@@ -271,7 +240,6 @@ def main() -> int:
             print(f"failed\n{exc}", file=sys.stderr)
             return 1
         print(summary[name])
-    interfaces()
     DONE.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"seeded {ROOT}")
     return 0
